@@ -10,6 +10,7 @@ typedef struct {
     SSL *relay_ssl; int listener_fd; uint16_t listen_port;
     int protocol_v2; uint32_t window; volatile sig_atomic_t *stop;
     tg_original_dst_fn resolve_dst; void *resolve_dst_ctx;
+    int direct_first; unsigned direct_timeout_ms; unsigned direct_fail_ttl_s; unsigned direct_mark;
 } tg_tunnel_config;
 
 /* Runs one relay session and services redirected local TCP connections until

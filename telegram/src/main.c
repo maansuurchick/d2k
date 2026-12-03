@@ -188,7 +188,9 @@ static int run_daemon(const char *config_path) {
         atomic_store(&external_available,1);
         (void)write_status(cfg.status_path,"connected\n");log_msg(cfg.worker?"relay connected (worker, mux v1)":protocol_v2?"relay session authenticated (mux v2)":"relay session authenticated (mux v1)");
         tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=listener,.listen_port=cfg.listen_port,
-            .protocol_v2=protocol_v2,.window=window,.stop=&stop_requested};
+            .protocol_v2=protocol_v2,.window=window,.stop=&stop_requested,
+            .direct_first=cfg.direct_first,.direct_timeout_ms=cfg.direct_timeout_ms,
+            .direct_fail_ttl_s=cfg.direct_fail_ttl_s,.direct_mark=cfg.direct_mark};
         int tunnel_rc=tg_tunnel_run(&tunnel);atomic_store(&external_available,0);close_ws(&ssl,&relay_fd);
         time_t lifetime=time(NULL)-began;
         if(lifetime>=60){healthy=1;failures=0;fast_deaths=0;}

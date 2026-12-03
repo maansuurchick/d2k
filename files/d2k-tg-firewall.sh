@@ -5,6 +5,10 @@ set -eu
 SET4=d2k_tg_dc
 SET6=d2k_tg_dc6
 PORT=1443
+# fwmark прямых проб d2ktg (совпадает с TG_DIRECT_MARK в конфигурации):
+# помеченные собственные соединения к DC пропускаются мимо OUTPUT-редиректа,
+# иначе прямая проба зациклится обратно на слушатель 1443.
+MARK=44
 CIDRS4="149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"
 CIDRS6="2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280:203::/48"
 
@@ -38,6 +42,7 @@ table inet $NFT_TABLE {
 	}
 	chain out {
 		type nat hook output priority -101; policy accept;
+		meta mark $MARK ip daddr @tg4 tcp dport 443 return
 		ip daddr @tg4 tcp dport 443 redirect to :$PORT
 	}
 	chain fwd6 {
@@ -84,6 +89,10 @@ ensure4() {
             ipt -t nat -I "$chain" 1 -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
         ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
     done
+    # Прямые пробы d2ktg (SO_MARK) не должны попасть в OUTPUT-редирект и
+    # зациклиться на слушателе. Правило вставляется перед редиректом.
+    ipt -t nat -C OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null ||
+        ipt -t nat -I OUTPUT 1 -p tcp -m mark --mark "$MARK/$MARK" -j RETURN || return 1
 }
 
 ensure6() {
@@ -126,6 +135,9 @@ ipt_stop() {
         while ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT"; do
             ipt -t nat -D "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || break
         done
+    done
+    while ipt -t nat -C OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null; do
+        ipt -t nat -D OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN || break
     done
     if command -v ip6tables >/dev/null 2>&1; then
         for chain in FORWARD OUTPUT; do

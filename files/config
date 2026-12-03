@@ -25,6 +25,15 @@ TG_ENABLED=0
 # TG_WORKER=1
 # TG_PORT=1443
 
+# Прямая проба к датацентру Telegram ДО релея («анти-DPI первым»). При неудаче
+# клиент переподключается и идёт через Worker; неудачные DC запоминаются на
+# TG_DIRECT_FAIL_TTL секунд. Требует mark-исключения в фаерволе
+# (d2k-tg-firewall.sh, MARK=44, совпадает с TG_DIRECT_MARK):
+# TG_DIRECT_FIRST=1
+# TG_DIRECT_TIMEOUT=2000
+# TG_DIRECT_FAIL_TTL=120
+# TG_DIRECT_MARK=44
+
 # Скачивания/обновления идут напрямую (без проводника VPS проекта).
 # Свой проводник при необходимости: D2K_GATE=http://<ваш-прокси>:9444
 D2K_GATE=

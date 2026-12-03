@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tg_tunnel.h"
+#include "tg_direct.h"
 #include "tg_listener.h"
 #include "tg_session.h"
 #include "tg_streams.h"
@@ -114,6 +115,11 @@ static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg
                                   :tg_listener_get_original_dst(fd,&port,ip);
         uint16_t ports[]={cfg->listen_port};
         if(dst_rc!=0 || tg_listener_is_self_dial(ip,port,ports,1)) { close(fd);continue; }
+        if(cfg->direct_first) {
+            tg_direct_config dc={.direct_first=1,.direct_timeout_ms=cfg->direct_timeout_ms,
+                                 .direct_fail_ttl_s=cfg->direct_fail_ttl_s,.direct_mark=cfg->direct_mark};
+            if(tg_direct_start(&dc,fd,ip,port,monotonic_ms()))continue;
+        }
         tg_stream *s=tg_stream_open(table);if(!s){close(fd);continue;}
         s->fd=fd;memcpy(s->target_ipv4,ip,4);s->target_port=port;s->connect_deadline_ms=monotonic_ms()+10000u;s->last_activity_ms=monotonic_ms();
         int rc=send_connect(s,table,pump);
@@ -206,7 +212,8 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
                 close_local_stream(&streams,s,1,&pump);
             }
         }
-        struct pollfd fds[TG_STREAM_MAX+2];tg_stream *map[TG_STREAM_MAX];nfds_t count=2;
+        struct pollfd fds[TG_STREAM_MAX + TG_DIRECT_MAX_SESSIONS*2 + 2];
+        tg_stream *map[TG_STREAM_MAX];nfds_t count=2;nfds_t stream_count=0;
         fds[0]=(struct pollfd){.fd=cfg->listener_fd,.events=POLLIN};
         fds[1]=(struct pollfd){.fd=tg_ws_pump_fd(&pump),.events=tg_ws_pump_events(&pump)};
         for(size_t i=0;i<streams.capacity;i++) {
@@ -214,8 +221,12 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
             short events=0;
             if(s->connected&&!s->remote_closed&&!s->local_eof&&(!cfg->protocol_v2||s->send_credit))events|=POLLIN;
             if(s->local_pending_len||s->to_local.bytes)events|=POLLOUT;
-            if(events){fds[count]=(struct pollfd){.fd=s->fd,.events=events};map[count-2]=s;count++;}
+            if(events){fds[count]=(struct pollfd){.fd=s->fd,.events=events};map[count-2]=s;count++;stream_count++;}
         }
+        tg_direct_config dc={.direct_first=cfg->direct_first,.direct_timeout_ms=cfg->direct_timeout_ms,
+                             .direct_fail_ttl_s=cfg->direct_fail_ttl_s,.direct_mark=cfg->direct_mark};
+        if(cfg->direct_first)
+            count=tg_direct_poll_setup(fds,(int)(sizeof fds/sizeof fds[0]),(int)count);
         int timeout=1000;uint64_t now=monotonic_ms();
         if(tg_session_read_expired(last_rx,now)){result=-1;break;}
         if(tg_session_ping_due(last_ping,now)){
@@ -241,7 +252,8 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
         int ready=poll(fds,count,timeout);
         if(ready<0){if(errno==EINTR)continue;result=-1;break;}
         if(fds[0].revents&POLLIN)accept_clients(cfg,&streams,&pump);
-        for(nfds_t i=2;i<count;i++)service_local_fd(cfg,&streams,&pump,map[i-2],fds[i].revents);
+        for(nfds_t i=2;i<2+stream_count;i++)service_local_fd(cfg,&streams,&pump,map[i-2],fds[i].revents);
+        if(cfg->direct_first)tg_direct_poll_handle(&dc,fds,monotonic_ms());
         if(fds[1].revents||SSL_pending(cfg->relay_ssl)>0) {
             if((fds[1].revents&POLLIN)||SSL_pending(cfg->relay_ssl)>0)last_rx=monotonic_ms();
             if(tg_ws_pump_process(&pump,fds[1].revents,relay_message,&relay)!=0){result=-1;break;}

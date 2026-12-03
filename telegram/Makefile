@@ -38,7 +38,7 @@ test-config: $(BUILD_DIR)/test-config
 
 d2ktg: $(BUILD_DIR)/d2ktg
 
-$(BUILD_DIR)/d2ktg: ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h src/main.c src/config.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c
+$(BUILD_DIR)/d2ktg: ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h src/main.c src/config.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/direct.c src/listener.c src/streams.c src/queue.c src/session.c
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ $(filter %.c,$^) $(OPENSSL_LIBS)
 
@@ -51,9 +51,9 @@ $(BUILD_DIR)/test-relay: test_relay.c src/ws.c src/identity.c src/net.c include/
 	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -o $@ test_relay.c src/ws.c src/identity.c src/net.c $(OPENSSL_LIBS)
 
 
-$(BUILD_DIR)/test-tls: test_tls.c ../files/tg-roots.pem src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c include/tg_tls.h include/tg_ws.h include/tg_register.h include/tg_identity.h include/tg_net.h include/tg_tunnel.h include/tg_streams.h include/tg_listener.h include/tg_session.h include/tg_wire.h
+$(BUILD_DIR)/test-tls: test_tls.c ../files/tg-roots.pem src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/direct.c src/listener.c src/streams.c src/queue.c src/session.c include/tg_tls.h include/tg_ws.h include/tg_register.h include/tg_identity.h include/tg_net.h include/tg_tunnel.h include/tg_streams.h include/tg_listener.h include/tg_session.h include/tg_wire.h
 	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ test_tls.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c $(OPENSSL_LIBS)
+	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ test_tls.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/direct.c src/listener.c src/streams.c src/queue.c src/session.c $(OPENSSL_LIBS)
 
 $(BUILD_DIR)/test-session: test_session.c src/session.c src/wire.c src/identity.c include/tg_session.h include/tg_wire.h include/tg_identity.h
 	mkdir -p $(BUILD_DIR)
@@ -88,7 +88,7 @@ $(BUILD_DIR)/test-identity: test_identity.c src/identity.c include/tg_identity.h
 	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -o $@ test_identity.c src/identity.c $(OPENSSL_LIBS)
 
 # Real local socket closure and output backpressure exercise private ownership.
-TUNNEL_TEST_SRC = test_tunnel_lifetime.c src/ws.c src/ws_pump.c src/listener.c src/streams.c src/queue.c src/wire.c src/session.c src/identity.c
+TUNNEL_TEST_SRC = test_tunnel_lifetime.c src/ws.c src/ws_pump.c src/listener.c src/streams.c src/queue.c src/wire.c src/session.c src/identity.c src/direct.c
 TUNNEL_TEST_HDR = include/tg_tunnel.h include/tg_ws.h include/tg_streams.h include/tg_listener.h include/tg_session.h include/tg_wire.h
 .PHONY: test-tunnel-lifetime san-tunnel-lifetime
 test: test-tunnel-lifetime

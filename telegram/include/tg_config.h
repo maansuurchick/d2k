@@ -14,6 +14,10 @@ typedef struct {
     uint16_t listen_port;
     uint16_t enroll_port;
     int worker; /* self-hosted Cloudflare Worker relay: no enrollment, no session auth */
+    int direct_first;          /* try direct TCP to the DC before the relay */
+    unsigned direct_timeout_ms; /* probe deadline: first DC byte must arrive */
+    unsigned direct_fail_ttl_s; /* failed-DC memory TTL */
+    unsigned direct_mark;        /* SO_MARK to bypass the OUTPUT redirect */
 } tg_config;
 
 typedef struct {
