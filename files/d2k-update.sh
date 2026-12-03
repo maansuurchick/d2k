@@ -1,0 +1,441 @@
+#!/bin/sh
+# shellcheck disable=SC1090 # dynamic shell fixtures or runtime config
+# Автообновление D2K.
+#
+#   check    узнать, есть ли новый выпуск (подпись обязательна)
+#   install  поставить последний выпуск: проверка, копия текущих файлов,
+#            установщик из выпуска, минута проверки служб; успех — копия
+#            удаляется (остаётся только новая версия), отказ — возвращается
+#   run      фоновый цикл: раз в сутки в 03:00–04:59 проверка, при
+#            AUTOUPDATE=1 — установка
+#   auto on|off  включить или выключить ночную установку
+#
+# Выпуск публикует .github/workflows/release.yml: latest.json с хешами
+# архивов по аркам и его подпись Ed25519. Ключ закреплён здесь, а не берётся
+# из сети. Архив — это сам выпуск с его установщиком (scripts/install.sh,
+# D2K_LOCAL): ставится ровно так же, как ручной установкой.
+set -u
+export PATH="${D2K_STUB_PATH:+$D2K_STUB_PATH:}/opt/sbin:/opt/bin:/sbin:/usr/sbin:/bin:/usr/bin"
+
+DIR=${D2K_DIR:-/opt/d2k}
+CONF=$DIR/config
+AUTOUPDATE=1
+# shellcheck disable=SC1090
+[ ! -r "$CONF" ] || . "$CONF"
+REPO=${D2K_REPO:-necronicle/d2k}
+DOWNLOAD=${D2K_UPDATE_DOWNLOAD:-https://github.com/$REPO/releases/download}
+LATEST=${D2K_UPDATE_LATEST:-https://github.com/$REPO/releases/latest/download}
+KEY=${D2K_UPDATE_KEY:-MCowBQYDK2VwAyEAqZkq/DsxeFJ1MCEEyFa7yzm80XiWf+cHPR1JsybbMPQ=}
+INIT=${D2K_INIT:-/opt/etc/init.d/S99d2k}
+SBIN=${D2K_SBIN:-/opt/sbin}
+NDM_HOOK=${D2K_NDM_HOOK:-/opt/etc/ndm/netfilter.d/001-d2k.sh}
+ROOT=${D2K_FS_ROOT:-}
+STATE=$DIR/state/update.json
+WORK=$DIR/.update
+# OpenWrt без USB-накопителя: /opt — каталог корневой ФС, то есть флеш.
+# Архив, распаковка и копия прежней версии (~20 МБ) туда не помещаются или
+# зря его изнашивают — они живут в RAM. Копия нужна только этому запуску.
+if [ -f "${D2K_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
+   [ "$(df -P "$DIR" 2>/dev/null | awk 'NR == 2 { print $6 }')" = / ]; then
+    WORK=${D2K_UPDATE_RAM:-/tmp/d2k-update}
+    while [ "${WORK%/}" != "$WORK" ]; do WORK=${WORK%/}; done
+fi
+LOG=$DIR/log/update.log
+HEALTH_WAIT=${D2K_UPDATE_HEALTH_WAIT:-60}
+RUN_EVERY=${D2K_UPDATE_TICK:-60}
+
+log() {
+    mkdir -p "$DIR/log" 2>/dev/null || true
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"
+}
+now() { date +%s; }
+# Поле состояния из прежнего update.json: число или строка без кавычек.
+field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p" "$STATE" 2>/dev/null | head -n 1; }
+# Текст для JSON: кавычки и обратные косые экранируются, переводы строк — в пробел.
+jtext() { printf '%s' "$1" | tr '\n\r\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+current_id() { head -n 1 "$DIR/release-id" 2>/dev/null; }
+arch() { head -n 1 "$DIR/release-arch" 2>/dev/null; }
+
+# Состояние для панели. Всё, что не передано, берётся из прежнего файла.
+# $1 busy ("", checking, installing); остальное — через переменные.
+write_state() {
+    mkdir -p "$DIR/state" || return 1
+    latest_json=null
+    [ ! -s "$WORK/latest.json" ] || latest_json=$(tr -d '\n' < "$WORK/latest.json")
+    tmp="$STATE.new.$$"
+    printf '{"busy":"%s","current":"%s","arch":"%s","auto":%s,"checked_utc":%s,"check_ok":%s,"check_error":"%s","latest":%s,"last_utc":%s,"last_ok":%s,"last_release":"%s","last_message":"%s","bad_release":"%s"}\n' \
+        "$1" "$(jtext "$(current_id)")" "$(jtext "$(arch)")" \
+        "$([ "$AUTOUPDATE" = 1 ] && echo true || echo false)" \
+        "${S_CHECKED:-$(field checked_utc)}" "${S_CHECK_OK:-$(field check_ok)}" \
+        "$(jtext "${S_CHECK_ERROR-$(field check_error)}")" "$latest_json" \
+        "${S_LAST_UTC:-$(field last_utc)}" "${S_LAST_OK:-$(field last_ok)}" \
+        "$(jtext "${S_LAST_RELEASE-$(field last_release)}")" \
+        "$(jtext "${S_LAST_MESSAGE-$(field last_message)}")" \
+        "$(jtext "${S_BAD-$(field bad_release)}")" > "$tmp" &&
+        mv -f "$tmp" "$STATE"
+}
+# Пустые поля прежнего файла — не JSON: подставить значения по умолчанию.
+defaults() {
+    [ -n "$(field checked_utc)" ] || S_CHECKED=${S_CHECKED:-0}
+    [ -n "$(field check_ok)" ] || S_CHECK_OK=${S_CHECK_OK:-false}
+    [ -n "$(field last_utc)" ] || S_LAST_UTC=${S_LAST_UTC:-0}
+    [ -n "$(field last_ok)" ] || S_LAST_OK=${S_LAST_OK:-false}
+}
+
+# Проводник через VPS проекта убран: по умолчанию скачивание напрямую.
+# Свой проводник: D2K_GATE=http://<ваш-прокси>:9444
+GATE=${D2K_GATE-}
+fetch() {
+    { [ -n "$GATE" ] &&
+        curl -fsL --proto '=https' --proxy "$GATE" --connect-timeout 8 \
+             --max-time "${3:-120}" -o "$2" "$1"; } ||
+        curl -fsL --proto '=https' --max-time "${3:-120}" -o "$2" "$1"
+}
+
+# Скачивает и проверяет latest.json в $WORK. Ноль — подпись сошлась.
+check() {
+    rm -f "$WORK/latest.json.new" "$WORK/latest.json.sig"
+    if ! fetch "$LATEST/latest.json" "$WORK/latest.json.new" ||
+       ! fetch "$LATEST/latest.json.sig" "$WORK/latest.json.sig"; then
+        check_error="не удалось скачать сведения о выпуске"; return 1
+    fi
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$KEY" > "$WORK/key.pem"
+    if [ "$(wc -c < "$WORK/latest.json.sig" | tr -d ' ')" != 64 ] ||
+       ! openssl pkeyutl -verify -pubin -inkey "$WORK/key.pem" -rawin \
+            -in "$WORK/latest.json.new" -sigfile "$WORK/latest.json.sig" >/dev/null 2>&1; then
+        rm -f "$WORK/latest.json.new"
+        check_error="подпись выпуска не сошлась"; return 1
+    fi
+    mv -f "$WORK/latest.json.new" "$WORK/latest.json" || { check_error="не удалось сохранить сведения о выпуске"; return 1; }
+    check_error=
+}
+latest_id() { sed -n 's/.*"release_id":"\([A-Za-z0-9][A-Za-z0-9._-]*\)".*/\1/p' "$WORK/latest.json" 2>/dev/null; }
+latest_sum() { sed -n "s/.*\"$1\":{\"sha256\":\"\([0-9a-f]\{64\}\)\".*/\1/p" "$WORK/latest.json" 2>/dev/null; }
+
+do_check() {
+    defaults
+    write_state checking
+    if check && cleanup_staging; then
+        S_CHECKED=$(now) S_CHECK_OK=true S_CHECK_ERROR='' write_state ""
+        log "проверка: последний выпуск $(latest_id), установлен ${current:-$(current_id)}"
+        return 0
+    fi
+    check_error=${check_error:-не удалось очистить временные файлы проверки}
+    S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$check_error write_state ""
+    log "проверка не удалась: $check_error"
+    return 1
+}
+
+# Файлы, которые меняет установщик. Состояние, журнал и каталог знаний — нет.
+installed_paths() {
+    for p in "$SBIN/d2kd" "$SBIN/d2kc" "$SBIN/d2kfetch" "$SBIN/d2kshadow" "$SBIN/d2khttp" "$SBIN/d2kpanel" "$SBIN/d2ktg" "$INIT" "$NDM_HOOK" \
+             "$DIR/config" "$DIR/release-id" "$DIR/release-arch" "$DIR/panel" "$DIR/files"; do
+        [ ! -e "$ROOT$p" ] || printf '%s\n' "${p#/}"
+    done
+    for p in "$ROOT$DIR"/*.sh; do [ ! -f "$p" ] || printf '%s\n' "${p#"$ROOT"/}"; done
+}
+
+health_sample() {
+    health_proc=${D2K_PROC_DIR:-/proc}
+    health_runtime=${D2K_RUNTIME_DIR:-/tmp/d2k}
+    health_release=$(current_id)
+    [ -n "$health_release" ] || return 1
+    # Match S99d2k defaults and shell assignment semantics, including quoted
+    # empty values, leading spaces and comments; print only fixed component names.
+    health_optional=$(
+        PANEL_LISTEN=127.0.0.1:8090
+        TG_ENABLED=0
+        [ ! -r "$CONF" ] || . "$CONF" >/dev/null 2>&1 || exit 1
+        [ -z "$PANEL_LISTEN" ] || printf '%s\n' d2kpanel:d2k-panel.pid
+        [ "$TG_ENABLED" != 1 ] || printf '%s\n' d2ktg:d2ktg.pid
+    ) || return 1
+    # shellcheck disable=SC2086 # words above are fixed names, never config text
+    set -- d2kd:d2kd.pid d2kc:d2k.pid $health_optional
+    for health_item in "$@"; do
+        health_name=${health_item%:*}
+        health_pid=$(cat "$DIR/run/${health_item#*:}" 2>/dev/null) || return 1
+        case "$health_pid" in ''|*[!0-9]*) return 1 ;; esac
+        kill -0 "$health_pid" 2>/dev/null || return 1
+        # A live PID or heartbeat alone cannot identify the installed executable.
+        health_disk=$(openssl dgst -sha256 -r "$SBIN/$health_name" 2>/dev/null | cut -d' ' -f1)
+        health_exe=$(openssl dgst -sha256 -r "$health_proc/$health_pid/exe" 2>/dev/null | cut -d' ' -f1)
+        [ -n "$health_disk" ] && [ "$health_disk" = "$health_exe" ] || return 1
+        awk -v pid="$health_pid" -v rid="$health_release" -v name="$health_name" '
+          FILENAME==ARGV[1] {sub(/^.*\) /, ""); if($1!="Z" && $1!="X") start=$20; next}
+          FILENAME==ARGV[2] {boot=$1; next}
+          FILENAME==ARGV[3] {
+            if(NF!=11 || $1!="D2KH1" || $2!=pid || !start || $3!=start ||
+               $5!=boot || $6!=rid || $7!~/^[0-9]+$/ || $7<1 || $10!=1 ||
+               $4!~/^[0-9]+$/ || $4<1) exit 1
+            if(name=="d2kc" && ($8!=rid || $9!=1)) exit 1
+            print name,pid,start,$4,$7; ok=1
+          }
+          END {if(!ok) exit 1}
+        ' "$health_proc/$health_pid/stat" "$health_proc/sys/kernel/random/boot_id" \
+          "$health_runtime/$health_name.health" || return 1
+    done
+}
+
+healthy() {
+    sleep "$HEALTH_WAIT"
+    health_sample > "$WORK/health.before" || return 1
+    sleep 2
+    health_sample > "$WORK/health.after" || return 1
+    # Advancing heartbeats establish current main-loop progress without mixing
+    # CLOCK_MONOTONIC with /proc/uptime (which includes time spent suspended).
+    # Require the same process incarnation and one wire version.
+    awk 'NR==FNR {pid[$1]=$2; start[$1]=$3; stamp[$1]=$4; wire[$1]=$5; count++; next}
+         {if($2!=pid[$1] || $3!=start[$1] || $4<=stamp[$1] || $5!=wire[$1] ||
+             (version && version!=$5)) bad=1; version=$5; seen++}
+         END {exit bad || seen!=count || seen<2}' "$WORK/health.before" "$WORK/health.after"
+}
+
+# Publish a PID-specific claim before inspecting a stale legacy lock. Two
+# simultaneous retries cannot both remove the lock and enter the workspace.
+claim=$WORK/lock.$$
+prepare_work() {
+    # /tmp is shared. A configured path alone does not establish ownership
+    # of the directory in which privileged cleanup will run.
+    case "$WORK" in ''|.|..|*/.|*/..) return 1 ;; esac
+    [ ! -L "$WORK" ] || return 1
+    [ -d "$WORK" ] || mkdir -m 700 "$WORK" 2>/dev/null || [ -d "$WORK" ] || return 1
+    [ ! -L "$WORK" ] || return 1
+    work_uid=$(id -u) || return 1
+    # Stock OpenWrt provides ls -n even on images without the stat applet.
+    # shellcheck disable=SC2012  # Read only permissions and numeric uid of one directory.
+    LC_ALL=C ls -ldn "$WORK" | awk -v uid="$work_uid" '
+        NR==1 && $3==uid && substr($1,1,1)=="d" &&
+            substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1}
+        END {exit !ok}'
+}
+cleanup_staging() {
+    rm -rf "$WORK/release" &&
+        rm -f "$WORK/release.tar.gz" "$WORK/previous.tar.new" "$WORK/previous.tar.retired" "$WORK/health.before" \
+            "$WORK/health.after" "$WORK/key.pem" "$WORK/latest.json.sig" "$WORK/latest.json.new"
+}
+cleanup_failed() {
+    defaults
+    case "$action" in
+        install) finish false "$(current_id)" "$1" ;;
+        check) S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$1 write_state ""; log "$1" ;;
+        *) log "$1" ;;
+    esac
+}
+release_lock() {
+    exit_status=$1
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ "$(readlink "$WORK/lock" 2>/dev/null)" = "lock.$$" ]; then
+        if ! cleanup_staging || ! rm -f "$STATE.new.$$" "$CONF.new.$$"; then
+            if [ "$exit_status" = 0 ]; then cleanup_failed "не удалось очистить временные файлы"; fi
+            exit_status=1
+        fi
+        if ! rm -f "$WORK/lock" "$claim/installer" "$claim/pid" || ! rmdir "$claim"; then
+            cleanup_failed "не удалось очистить блокировку обновления"
+            exit_status=1
+        fi
+    else
+        rm -f "$claim/pid" && rmdir "$claim" || exit_status=1
+    fi
+    exit "$exit_status"
+}
+with_lock() {
+    prepare_work && mkdir -m 700 "$claim" || return 1
+    trap 'release_lock $?' EXIT
+    trap 'exit 1' HUP INT TERM
+    echo $$ > "$claim/pid" || return 1
+    for other in "$WORK"/lock.*; do
+        [ "$other" != "$claim" ] && [ -d "$other" ] && [ ! -L "$other" ] || continue
+        owner=${other##*.}
+        case "$owner" in ''|0|*[!0-9]*) continue ;; esac
+        if kill -0 "$owner" 2>/dev/null; then
+            log "обновление уже выполняется (pid $owner)"; return 1
+        fi
+        [ ! -L "$other/pid" ] && [ -f "$other/pid" ] &&
+            [ "$(cat "$other/pid" 2>/dev/null)" = "$owner" ] || continue
+        # install.sh may outlive an updater killed during file replacement.
+        installer=$(cat "$other/installer" 2>/dev/null)
+        case "$installer" in
+            ''|*[!0-9]*) ;;
+            *) ! kill -0 "$installer" 2>/dev/null || return 1
+               rm -f "$other/installer" || return 1 ;;
+        esac
+        rm -f "$other/pid" || return 1
+        rmdir "$other" 2>/dev/null || true
+    done
+    if [ -L "$WORK/lock" ]; then
+        link=$(readlink "$WORK/lock") || return 1
+        old=${link#lock.}
+        case "$old" in ''|0|*[!0-9]*) return 1 ;; esac
+        [ "$link" = "lock.$old" ] && ! kill -0 "$old" 2>/dev/null || return 1
+        rm -f "$WORK/lock" || return 1
+    elif [ -d "$WORK/lock" ]; then
+        # The previous updater used a directory and a pid file.
+        old=$(cat "$WORK/lock/pid" 2>/dev/null)
+        case "$old" in ''|0|*[!0-9]*) return 1 ;; esac
+        ! kill -0 "$old" 2>/dev/null || return 1
+        rm -f "$WORK/lock/pid" && rmdir "$WORK/lock" || return 1
+    fi
+    ln -s "lock.$$" "$WORK/lock" || return 1
+    cleanup_staging || { cleanup_failed "не удалось очистить рабочий каталог обновления"; return 1; }
+    "$@"
+}
+
+do_install() {
+    defaults
+    write_state installing
+    install_release "${1:-}"
+}
+finish() {
+    # $1 ok, $2 выпуск, $3 сообщение, $4 плохой выпуск (или пусто).
+    S_LAST_UTC=$(now) S_LAST_OK=$1 S_LAST_RELEASE=$2 S_LAST_MESSAGE=$3 S_BAD=${4-$(field bad_release)} write_state ""
+    log "$3"
+}
+# Once install health or rollback restart is confirmed, atomically separate
+# the retired archive from a backup that is still needed for recovery.
+retire_backup() {
+    mv -f "$WORK/previous.tar" "$WORK/previous.tar.retired" && cleanup_staging
+}
+install_release() {
+    check || { S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$check_error write_state installing
+               finish false "" "установка не начата: $check_error"; return 1; }
+    S_CHECKED=$(now) S_CHECK_OK=true S_CHECK_ERROR=''
+    rid=$(latest_id); a=$(arch)
+    if [ -z "$rid" ] || [ -z "$a" ]; then
+        finish false "$rid" "установка не начата: неизвестен выпуск или арка роутера"; return 1
+    fi
+    if [ "$rid" = "$(current_id)" ]; then
+        if [ ! -f "$WORK/previous.tar" ]; then
+            cleanup_staging || { cleanup_failed "выпуск $rid установлен, очистка не завершена"; return 1; }
+            finish true "$rid" "выпуск $rid уже установлен"; return 0
+        fi
+        # release-id is written before install.sh finishes. Complete the
+        # signed installation and check its health before retiring the backup.
+    elif [ "$1" != manual ] && [ "$rid" = "$(field bad_release)" ]; then
+        finish false "$rid" "выпуск $rid однажды не прошёл проверку — ночью не ставится, только вручную"; return 1
+    fi
+    sum=$(latest_sum "$a")
+    [ -n "$sum" ] || { finish false "$rid" "в выпуске $rid нет сборки для $a"; return 1; }
+    fetch "$DOWNLOAD/$rid/d2k-$a.tar.gz" "$WORK/release.tar.gz" 600 ||
+        { finish false "$rid" "не удалось скачать выпуск $rid"; return 1; }
+    got=$(openssl dgst -sha256 -r "$WORK/release.tar.gz" | cut -d' ' -f1)
+    [ "$got" = "$sum" ] || { finish false "$rid" "архив выпуска $rid не совпал с подписанным хешем"; return 1; }
+    rm -rf "$WORK/release"
+    if ! mkdir -m 700 "$WORK/release" || ! tar -xzf "$WORK/release.tar.gz" -C "$WORK/release" ||
+       ! chmod 700 "$WORK/release"; then
+        finish false "$rid" "архив выпуска $rid не распаковался"; return 1
+    fi
+
+    rm -f "$WORK/release.tar.gz" || {
+        finish false "$rid" "не удалось удалить распакованный архив выпуска"; return 1
+    }
+
+    # Копия того, что заменит установщик, — до первой замены.
+    if [ ! -f "$WORK/previous.tar" ]; then
+        # shellcheck disable=SC2046  # список путей без пробелов, нарочно словами
+        if ! (umask 077; tar -cf "$WORK/previous.tar.new" -C "${ROOT:-/}" $(installed_paths)) ||
+           ! mv -f "$WORK/previous.tar.new" "$WORK/previous.tar"; then
+            finish false "$rid" "не удалось сохранить текущую версию — установка не начата"; return 1
+        fi
+    fi
+    prev=$(current_id)
+    log "ставлю выпуск $rid (был ${prev:-неизвестен})"
+    installed=0
+    D2K_LOCAL="$WORK/release" D2K_RELEASE_ID="$rid" D2K_UPDATING=1 \
+           sh -c '
+               echo $$ > "$1/installer" &&
+                   kill -0 "$2" 2>/dev/null &&
+                   [ "$(readlink "$3/lock")" = "lock.$2" ] || exit 1
+               script=$D2K_LOCAL/scripts/install.sh
+               if grep -Fqx "# D2K verified update workspace v1" "$script"; then
+                   exec sh "$script" --verified-update "$2"
+               fi
+               exec sh "$script"
+           ' sh "$claim" "$$" "$WORK" >> "$LOG" 2>&1 && installed=1
+    # Older installers leave the full extracted release on tmpfs. Drop it
+    # before waiting for the live services or starting rollback.
+    if ! rm -rf "$WORK/release"; then
+        log "не удалось удалить распакованный выпуск $rid"
+        if [ "$installed" = 1 ]; then
+            finish false "$rid" "установщик завершился, очистка не удалась; проверка служб отложена"
+            return 1
+        fi
+    fi
+    if [ "$installed" = 1 ] && healthy; then
+        if ! retire_backup; then
+            finish false "$rid" "выпуск $rid прошёл проверку, очистка не завершена" ""
+            return 1
+        fi
+        finish true "$rid" "установлен выпуск $rid" ""
+        return 0
+    fi
+    log "выпуск $rid не прошёл проверку — возвращаю ${prev:-прежнюю версию}"
+    if ! "$INIT" stop >> "$LOG" 2>&1; then
+        finish false "$rid" "выпуск $rid не прошёл проверку; остановка не удалась, файлы не перезаписаны; копия: $WORK/previous.tar" "$rid"
+        return 1
+    fi
+    if tar -xf "$WORK/previous.tar" -C "${ROOT:-/}" && "$INIT" start >> "$LOG" 2>&1; then
+        if retire_backup; then
+            finish false "$rid" "выпуск $rid не прошёл проверку; возвращена прежняя версия" "$rid"
+        else
+            finish false "$rid" "возвращена прежняя версия, очистка не завершена" "$rid"
+        fi
+    else
+        finish false "$rid" "выпуск $rid не прошёл проверку, и прежняя версия не вернулась; копия: $WORK/previous.tar" "$rid"
+    fi
+    return 1
+}
+
+# Ночной цикл: один раз за сутки в окне 03:00–04:59.
+run() {
+    trap 'exit 0' INT TERM HUP
+    pending_cleanup=1
+    while :; do
+        # The released updater can still be doing its health check when the
+        # new service starts. Retry local cleanup on the existing tick.
+        if [ "$pending_cleanup" = 1 ] && "$0" cleanup; then pending_cleanup=0; fi
+        hour=$(date +%H); day=$(date +%Y%m%d)
+        if [ "$hour" = 03 ] || [ "$hour" = 04 ]; then
+            prepare_work && [ ! -L "$WORK/night" ] || return 1
+            [ ! -e "$WORK/night" ] || [ -f "$WORK/night" ] || return 1
+            if [ "$(cat "$WORK/night" 2>/dev/null)" != "$day" ]; then
+                echo "$day" > "$WORK/night" || return 1
+                # Тумблер меняет config, а цикл живёт с запуска службы:
+                # значение при старте могло устареть (поле 10.10.2026).
+                # shellcheck disable=SC1090
+                AUTOUPDATE=$(AUTOUPDATE=1; [ ! -r "$CONF" ] || . "$CONF" >/dev/null 2>&1
+                             echo "$AUTOUPDATE")
+                if [ "$AUTOUPDATE" = 1 ]; then
+                    # Отдельной сессией: установщик останавливает службу,
+                    # а с ней и этот цикл.
+                    start-stop-daemon -S -b -x "$0" -- install
+                else
+                    "$0" check || true
+                fi
+            fi
+        fi
+        sleep "$RUN_EVERY" & wait $!
+    done
+}
+
+set_auto() {
+    v=$1
+    if grep -q '^AUTOUPDATE=' "$CONF" 2>/dev/null; then
+        sed "s/^AUTOUPDATE=.*/AUTOUPDATE=$v/" "$CONF" > "$CONF.new.$$" && mv -f "$CONF.new.$$" "$CONF"
+    else
+        printf 'AUTOUPDATE=%s\n' "$v" >> "$CONF"
+    fi
+    AUTOUPDATE=$v; defaults; write_state ""
+    log "ночная установка: $([ "$v" = 1 ] && echo включена || echo выключена)"
+}
+
+action=${1:-}
+case "$action" in
+    cleanup) with_lock : ;;
+    check) with_lock do_check ;;
+    install) with_lock do_install "${2:-}" ;;
+    run) run ;;
+    auto) case "${2:-}" in on) with_lock set_auto 1 ;; off) with_lock set_auto 0 ;; *) exit 2 ;; esac ;;
+    *) echo "usage: $0 {check|install [manual]|run|auto on|off}" >&2; exit 2 ;;
+esac
