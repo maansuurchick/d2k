@@ -145,20 +145,21 @@ exec /bin/cp "$@"
   const migrationConfig = path.join(tmp, 'opt/d2k/config');
   const identityPath = path.join(tmp, 'opt/d2k/state/tg.identity');
   fs.writeFileSync(identityPath, 'existing-private-identity');
+  // Migration is removed: any config with custom TG_RELAY_URL / D2K_GATE /
+  // D2K_RELAY_URL is preserved byte-for-byte, including old VPS IPs.
   const oldIP = '213.176.74.63';
   for (const quote of ['', "'", '"']) {
-    fs.writeFileSync(migrationConfig, `PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=${quote}wss://${oldIP}.nip.io/ws${quote}\nD2K_GATE=${quote}http://${oldIP}:9444${quote}\nD2K_RELAY_URL=${quote}https://${oldIP}.nip.io:9443/resolve${quote}\n`);
+    const configWithOldEndpoints = `PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=${quote}wss://${oldIP}.nip.io/ws${quote}\nD2K_GATE=${quote}http://${oldIP}:9444${quote}\nD2K_RELAY_URL=${quote}https://${oldIP}.nip.io:9443/resolve${quote}\n`;
+    fs.writeFileSync(migrationConfig, configWithOldEndpoints);
     run('install');
-    const migrated = fs.readFileSync(migrationConfig, 'utf8');
-    assert(!migrated.includes(oldIP), 'saved project defaults must migrate');
+    const afterInstall = fs.readFileSync(migrationConfig, 'utf8');
+    assert.equal(afterInstall, configWithOldEndpoints, 'config with old VPS IPs must be preserved verbatim — no rewrite');
+    assert(!afterInstall.includes('TG_ENROLL_PORT'), 'installer must not inject TG_ENROLL_PORT into existing config');
+    assert(afterInstall.includes(oldIP), 'old TG_RELAY_URL/D2K_GATE/D2K_RELAY_URL must survive unchanged');
     assert.equal(fs.statSync(migrationConfig).mode & 0o777, 0o600);
-    assert(fs.readFileSync(path.join(tmp, 'calls.migration-mode'), 'utf8').trim().split('\n').every(mode => mode === '-rw-------'), 'staged config is private before rename');
-    assert.match(migrated, /TG_RELAY_URL=wss:\/\/85\.192\.60\.175\.nip\.io\/ws/);
-    assert.match(migrated, /TG_ENROLL_PORT=9443/);
-    assert.match(migrated, /TG_ENABLED=0/);
     assert.equal(fs.readFileSync(identityPath, 'utf8'), 'existing-private-identity');
     run('install');
-    assert.equal(fs.readFileSync(migrationConfig, 'utf8'), migrated, 'migration is idempotent');
+    assert.equal(fs.readFileSync(migrationConfig, 'utf8'), afterInstall, 'config preservation is idempotent');
   }
   const customConfig = `PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=wss://${oldIP}.nip.io/custom\nTG_ENROLL_PORT=9555\nD2K_GATE=\nD2K_RELAY_URL=https://custom.example/resolve\nTG_RELAY_SECRET=preserved\n`;
   fs.writeFileSync(migrationConfig, customConfig);

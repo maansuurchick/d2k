@@ -106,7 +106,7 @@ nfq6_direct() {
 
 echo "== подготовка контейнера =="
 apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq iptables ipset iproute2 openssl ca-certificates >/dev/null 2>&1
+apt-get install -y -qq iptables ipset iproute2 openssl ca-certificates libssl-dev pkg-config >/dev/null 2>&1
 command -v start-stop-daemon >/dev/null || fail "нет start-stop-daemon — установщик на такой системе не работает"
 
 case "$(uname -m)" in
@@ -120,6 +120,7 @@ echo "== сборка того, что будет установлено =="
 # Кросс-сборка проверяется отдельно, гейтом; здесь проверяется установка.
 make -s -C core d2kc d2kfetch d2kshadow
 make -s -C datapath d2kd
+make -s -C telegram d2ktg
 cc -Wall -Wextra -Werror -o /tmp/d2k-ipv6-direct tests/ipv6-direct.c
 
 mkdir -p "$REL/builds" "$REL/files/fake" "$REL/internal/web/assets" "$REL/scripts"
@@ -131,11 +132,10 @@ cp core/profiles/modern.hex "$REL/core/profiles/modern.hex"
 cp core/profiles/legacy.hex "$REL/core/profiles/legacy.hex"
 cp core/d2kfetch "$REL/builds/d2kfetch-linux-$ARCH"
 cp datapath/d2kd "$REL/builds/d2kd-linux-$ARCH"
-# d2ktg берётся готовым из builds/ — единственный бинарник, который там
-# остался в git. Его собирают со статическим OpenSSL, это минуты на арку, а
-# лаборатория проверяет установку, не сам туннель. Остальные четыре собираются
-# выше нативно; на роутер все пять идут только подписанным выпуском.
-cp builds/d2ktg-linux-arm64 "$REL/builds/d2ktg-linux-$ARCH"
+# d2ktg собирается нативно командой выше (make -C telegram d2ktg).
+# Статический OpenSSL для кросс-сборки релиза проверяется отдельно;
+# здесь нужен только работающий бинарник той же арки, что и контейнер.
+cp telegram/build/d2ktg "$REL/builds/d2ktg-linux-$ARCH"
 make -s -C panel clean >/dev/null
 make -s -C panel d2kpanel
 cp panel/d2kpanel "$REL/builds/d2kpanel-linux-$ARCH"
@@ -255,16 +255,12 @@ nfq6_direct
 [ -x "$DIR/d2k-tg-firewall.sh" ] || fail "не установлен firewall Telegram"
 [ -x "$DIR/d2k-tg-watchdog.sh" ] || fail "не установлен сторож Telegram"
 [ -x "$DIR/d2k-instagram-dns.sh" ] || fail "не установлен Instagram DNS manager"
-[ -s "$DIR/files/meta-ranges.txt" ] || fail "не установлены диапазоны Meta для проверки VPS-ответа"
-# The first DNS refresh runs in the background (service scheduler), not in the installer.
-dns_wait=0
-while [ "$dns_wait" -lt 30 ] && [ ! -s "$DIR/state/instagram-dns-last-success" ]; do
-    sleep 1; dns_wait=$((dns_wait + 1))
-done
-[ "$(grep -c '^ip host instagram.com 157.240.9.174$' /tmp/d2k-ndmc-state)" = 1 ] || fail "фоновое обновление не применило VPS Instagram-резолв"
-[ "$(grep -c '^ip host web.whatsapp.com 157.240.9.52$' /tmp/d2k-ndmc-state)" = 1 ] || fail "фоновое обновление не прописало WhatsApp Web"
-[ "$(grep -c '^instagram.com 157.240.9.174$' "$DIR/state/instagram-ip-hosts.tsv")" = 1 ] || fail "установщик не сохранил владение Instagram-записью"
-[ "$(grep -c '^www.instagram.com 157.240.9.175$' "$DIR/state/instagram-ip-hosts.tsv" || true)" = 0 ] || fail "установщик присвоил себе заранее существующую запись"
+[ -s "$DIR/files/meta-ranges.txt" ] || fail "не установлены диапазоны Meta"
+# Резолвер Meta выключен по умолчанию (D2K_RELAY_URL пуст): фоновый refresh не
+# резолвит ничего и не трогает пользовательские записи NDM.
+[ "$(grep -c '^ip host instagram.com 203.0.113.10$' /tmp/d2k-ndmc-state)" = 1 ] || fail "отключённый резолвер тронул пользовательскую запись instagram.com"
+[ "$(grep -c '^ip host www.instagram.com 157.240.9.175$' /tmp/d2k-ndmc-state)" = 1 ] || fail "отключённый резолвер тронул существующую запись www.instagram.com"
+[ ! -s "$DIR/state/instagram-ip-hosts.tsv" ] || fail "отключённый резолвер записал манифест владения"
 [ -s "$DIR/files/tg-roots.pem" ] || fail "не установлен CA bundle Telegram"
 /opt/sbin/d2ktg --version | grep -q 'features=per-install-enrollment' || fail "нет автоматической регистрации C-туннеля"
 [ "$(grep -c '^TG_ENABLED=1$' "$DIR/config")" = 1 ] || fail "Telegram должен быть включён по умолчанию"

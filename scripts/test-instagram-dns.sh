@@ -143,8 +143,8 @@ grep -q -- '--check-instagram-ip instagram.com 157.240.9.174' "$TMP/curl-calls" 
 grep -q 'повтор TLS-пробы 1/2' "$TMP/refresh.log" || fail "transient IP probe failure was not retried"
 ok "refresh pins VPS-verified Instagram, fbcdn and WhatsApp IPs and records only D2K-owned pairs"
 
-# Without an override the router asks d2k's own C resolver on the enrollment
-# port, pinning the nip.io name to its literal address on that same port.
+# Without an override D2K_RELAY_URL is empty; the resolver is disabled and no
+# /resolve POST is made.
 DEF="$TMP/default"
 mkdir -p "$DEF/d2k/state" "$DEF/d2k/files" "$DEF/d2k/log"
 : > "$DEF/d2k/config"; cp "$TMP/d2k/files/meta-ranges.txt" "$DEF/d2k/files/"
@@ -153,11 +153,12 @@ env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$DEF/d2k" D2K_CONFIG="$DEF/d2k/config" \
     D2K_META_RANGES="$DEF/d2k/files/meta-ranges.txt" \
     NDMC_STATE="$DEF/ndmc-state" NDMC_CALLS="$DEF/ndmc-calls" \
     CURL_CALLS="$DEF/curl-calls" OPENSSL_KEY="$DEF/openssl-key" \
-    D2K_INSTAGRAM_LOG="$DEF/refresh.log" sh "$SCRIPT" refresh || { cat "$DEF/refresh.log" >&2; fail "refresh against the default resolver failed"; }
-grep -q -- '--resolve 85.192.60.175.nip.io:9443:85.192.60.175 -X POST https://85.192.60.175.nip.io:9443/resolve' "$DEF/curl-calls" \
-    || { cat "$DEF/curl-calls" >&2; fail "default resolver is not d2k's own https://85.192.60.175.nip.io:9443/resolve"; }
-! grep -q 'nip.io/resolve\|:443:' "$DEF/curl-calls" || fail "refresh still calls the z2k relay /resolve on 443"
-ok "default resolver is d2k's own C /resolve on port 9443 without authentication"
+    D2K_INSTAGRAM_LOG="$DEF/refresh.log" D2K_RELAY_URL= sh "$SCRIPT" refresh || { cat "$DEF/refresh.log" >&2; fail "refresh with empty D2K_RELAY_URL failed"; }
+! grep -q '/resolve' "$DEF/curl-calls" \
+    || { cat "$DEF/curl-calls" >&2; fail "resolver was called despite empty D2K_RELAY_URL"; }
+grep -q 'резолвер Meta выключен' "$DEF/refresh.log" \
+    || { cat "$DEF/refresh.log" >&2; fail "log does not contain 'резолвер Meta выключен' when D2K_RELAY_URL is empty"; }
+ok "default resolver is disabled (D2K_RELAY_URL empty): no /resolve POST, log confirms резолвер Meta выключен"
 
 : > "$TMP/curl-calls"
 env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \

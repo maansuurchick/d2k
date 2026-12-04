@@ -290,9 +290,9 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   assert.match(read(log('opkg')), /^install kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle openssl-util$/m,
     'opkg must install the missing packages');
 
-  // 6b. 24.10 через проводник на VPS: свой конфиг opkg — строки opkg.conf без
-  //     src и штатные зеркала downloads.openwrt.org по http:// (подписи сверяет
-  //     opkg); чужой источник в попытку не входит. Проводник лёг — напрямую.
+  // 6b. 24.10 без проводника на VPS (D2K_GATE по умолчанию пуст): свой конфиг
+  //     opkg — строки opkg.conf без src и штатные зеркала downloads.openwrt.org
+  //     по http:// (подписи сверяет opkg); чужой источник в попытку не входит.
   const opkgEtc = path.join(tmp, 'opkg-etc');
   put(path.join(opkgEtc, 'opkg.conf'), 'dest root /\nlists_dir ext /var/opkg-lists\noption check_signature\n', 0o644);
   put(path.join(opkgEtc, 'opkg/distfeeds.conf'),
@@ -302,19 +302,10 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   fs.rmSync(path.join(bin, 'openssl'));
   reset();
   ok(run('install', { ...opkgEnv, D2K_OPENWRT_OPKG_ETC: opkgEtc }));
-  assert.match(read(log('opkg-gate')), /^http:\/\/85\.192\.60\.175:9444 update$/m, 'opkg list update via the gate');
-  assert.match(read(log('opkg-gate')), /^http:\/\/85\.192\.60\.175:9444 install$/m, 'opkg install via the gate');
-  assert.equal(read(log('opkg-gate-conf')),
-    'dest root /\nlists_dir ext /var/opkg-lists\noption check_signature\n' +
-    'src/gz openwrt_core http://downloads.openwrt.org/releases/24.10.8/targets/x86/64/packages\n' +
-    'src/gz openwrt_base http://downloads.openwrt.org/releases/24.10.8/packages/x86_64/base\n',
-    'gate attempt: opkg.conf without src plus official feeds over http:// only');
-  fs.rmSync(path.join(bin, 'openssl'));
-  reset();
-  ok(run('install', { ...opkgEnv, D2K_OPENWRT_OPKG_ETC: opkgEtc, GATE_DOWN: '1' }));
-  assert.match(read(log('opkg-gate')), /update$/m, 'the gate was tried first');
+  assert.equal(read(log('opkg-gate')).trim(), '', 'opkg goes direct with empty D2K_GATE (no gate log entries)');
+  assert.match(read(log('opkg')), /^update$/m, 'opkg list update directly');
   assert.match(read(log('opkg')), /^install kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle openssl-util$/m,
-    'with the gate down opkg installs directly');
+    'opkg installs directly');
 
   // 7. FW_BACKEND=iptables in the config keeps the iptables path: it needs iptables.
   const config = path.join(tmp, 'opt/d2k/config');

@@ -112,7 +112,7 @@ S99_SNIPPET='echo "$FW_BACKEND $D2K_FW"'
 ok "OpenWrt picks nftables, Keenetic stays on iptables, explicit choice wins"
 
 # --- the ruleset ------------------------------------------------------------
-S99_SNIPPET='fw_up && fw_installed' s99 "$TMP/nftonly" || fail "nft fw_up failed"
+S99_SNIPPET='fw_up && fw_installed' s99 "$TMP/nftonly" D2K_GATE=198.51.100.77:9444 || fail "nft fw_up failed"
 r=$(table d2k)
 [ -n "$r" ] || fail "table inet d2k not loaded"
 for c in 'chain out {' 'chain in_rules {' 'chain in_forward {' 'chain in_input {' 'chain nat_post {'; do
@@ -164,17 +164,17 @@ for c in out in_rules; do
 done
 # The VPS install gate is D2K's own channel (field 14.10.2026): RETURN in
 # both chains before the first queue rule; an empty D2K_GATE removes it.
-want 'ip daddr 85.192.60.175 tcp dport 9444 return'
-want 'ip saddr 85.192.60.175 tcp sport 9444 return'
+want 'ip daddr 198.51.100.77 tcp dport 9444 return'
+want 'ip saddr 198.51.100.77 tcp sport 9444 return'
 for c in out in_rules; do
     printf '%s\n' "$r" | sed -n "/chain $c {/,/^	}/p" | awk '
-        /85\.192\.60\.175 tcp [ds]port 9444 return/ { if (!q) seen = 1 }
+        /198\.51\.100\.77 tcp [ds]port 9444 return/ { if (!q) seen = 1 }
         /queue num/ && !/meta mark 0x32 queue/ && !/meta mark 0x33 queue/ && !/ct mark & 0x08000000/ { q = 1 }
         END { exit !seen }' || fail "chain $c: no gate return before the first queue rule"
 done
 S99_SNIPPET='fw_up' s99 "$TMP/nftonly" D2K_GATE= || fail "nft fw_up without a gate failed"
 if table d2k | grep -q 9444; then fail "empty D2K_GATE must leave no gate rule in nft"; fi
-S99_SNIPPET='fw_up' s99 "$TMP/nftonly" || fail "nft fw_up (restore) failed"
+S99_SNIPPET='fw_up' s99 "$TMP/nftonly" D2K_GATE=198.51.100.77:9444 || fail "nft fw_up (restore) failed"
 rst=$(table d2k_rst)
 # Ключ — кортеж зонда (порт . цель . порт цели), не один порт (ревью 07.10).
 printf '%s\n' "$rst" | grep -qF 'set rst4 { type inet_service . ipv4_addr . inet_service; flags timeout; }' || fail "inet d2k_rst rst4 set"

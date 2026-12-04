@@ -204,12 +204,9 @@ exit 0`));
     ['http://fixture.test/latest/latest.json', 'http://fixture.test/latest/latest.json.sig',
       `http://fixture.test/${rid}/d2k-amd64.tar.gz`],
     'выпуск берётся перечнем, подписью и архивом — в этом порядке');
-  // Каждая загрузка выпуска сперва идёт через проводник на VPS (CONNECT).
-  const GATE = 'http://85.192.60.175:9444';
-  const releaseUrls = ['http://fixture.test/latest/latest.json', 'http://fixture.test/latest/latest.json.sig',
-    `http://fixture.test/${rid}/d2k-amd64.tar.gz`];
-  assert.deepEqual(read(log('curl-gate')).trim().split('\n'), releaseUrls.map((u) => `${GATE} ${u}`),
-    'выпуск сперва качается через проводник на VPS');
+  // D2K_GATE по умолчанию пуст: все загрузки идут напрямую, без проводника.
+  assert.equal(read(log('curl-gate')).trim(), '',
+    'с пустым D2K_GATE загрузки идут напрямую, без попытки через проводник');
   assert.match(fresh, /подпись сошлась/, 'установка должна сказать, что подпись проверена');
   assert(fs.existsSync(d2kd), 'комплект должен встать');
   assert(fs.existsSync(path.join(tmp, 'opt/sbin/d2kfetch')), 'прибор устанавливается вместе с выпуском');

@@ -419,18 +419,12 @@ try {
     assert.equal(spawnSync('/bin/sh', [updater, 'install'], { env: owrt, encoding: 'utf8' }).status, 0);
     assert(read(path.join(tmp, 'installer-path')).startsWith(path.join(dir, '.update') + '/'), 'OpenWrt с USB под /opt: рабочий каталог на USB');
   }
-  // Проводник на VPS: проверка выпуска сперва идёт через него, а когда он
-  // недоступен — напрямую, без отказа.
+  // D2K_GATE по умолчанию пуст: проверка выпуска идёт напрямую, без проводника.
   const gateLog = path.join(feed, '..', 'gate.log');
   fs.rmSync(gateLog, { force: true });
   assert.equal(run('check').status, 0);
-  assert.match(read(gateLog), /^http:\/\/85\.192\.60\.175:9444 https:\/\/example\.test\/.*latest\.json$/m,
-    'перечень выпуска сперва через проводник');
-  fs.rmSync(gateLog, { force: true });
-  assert.equal(spawnSync('/bin/sh', [updater, 'check'], { env: { ...env, GATE_DOWN: '1' }, encoding: 'utf8' }).status, 0,
-    'упавший проводник не мешает проверке выпуска');
-  assert.equal(state().check_ok, true);
-  assert.match(read(gateLog), /latest\.json/, 'попытка через проводник была и при его отказе');
+  assert.equal(read(gateLog).trim(), '',
+    'с пустым D2K_GATE проверка выпуска идёт напрямую, без попытки через проводник');
   assert.equal(spawnSync('/bin/sh', [updater, 'check'], { env: { ...env, D2K_GATE: '' }, encoding: 'utf8' }).status, 0);
   assert.equal(read(path.join(dir, 'state/catalog.json')), knowledge);
   assert.equal(read(path.join(dir, 'state/dns-cache')), 'preserve-dns');

@@ -84,22 +84,15 @@ tool=curl
         DOWNLOAD_FAIL=0 sh -c "$command"
         [ -s "$RUN_MARKER" ]
         [ ! -e "$(cat "$CURL_TARGET")" ]
+        # README install goes direct only: no VPS gate, no --proxy, just
+        # raw.githubusercontent.com and the partial-download protection.
         [ "$(cat "$CURL_URL")" = "https://raw.githubusercontent.com/necronicle/d2k/main/scripts/$script.sh" ] \
             || { echo "команда $tool $script тянет не тот адрес" >&2; exit 1; }
+        [ ! -s "$GATE_LOG" ] || { echo "команда $tool $script идёт через VPS, но должна напрямую" >&2; exit 1; }
         if [ "$script" = install ]; then
             [ "$(cat "$RUN_MARKER")" = executed:main ] \
                 || { echo "установка $tool идёт не с ветки main" >&2; exit 1; }
         fi
-        # Сперва через проводник на VPS.
-        [ "$(head -1 "$GATE_LOG")" = "http://85.192.60.175:9444" ] \
-            || { echo "команда $tool $script не идёт сперва через VPS" >&2; exit 1; }
-        # Проводник лёг — загрузка повторяется напрямую и исполняется.
-        rm -f "$RUN_MARKER" "$GATE_LOG"
-        GATE_FAIL=1 sh -c "$command" || { echo "отказ VPS сорвал команду $tool $script" >&2; exit 1; }
-        if [ ! -s "$RUN_MARKER" ] || [ ! -s "$GATE_LOG" ]; then
-            echo "после отказа VPS команда $tool $script не пошла напрямую" >&2; exit 1
-        fi
         [ ! -e "$(cat "$CURL_TARGET")" ] || { echo "временный файл остался: $tool $script" >&2; exit 1; }
-        rm -f "$GATE_LOG"
     done
-echo 'README install/uninstall (curl): запуск через VPS и напрямую, защита от неполной загрузки и уборка прошли'
+echo 'README install/uninstall (curl): прямая загрузка, защита от неполной загрузки и уборка прошли'
