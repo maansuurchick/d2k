@@ -22,7 +22,7 @@ CONF=$DIR/config
 AUTOUPDATE=1
 # shellcheck disable=SC1090
 [ ! -r "$CONF" ] || . "$CONF"
-REPO=${D2K_REPO:-necronicle/d2k}
+REPO=${D2K_REPO:-maansuurchick/d2k-solo}
 DOWNLOAD=${D2K_UPDATE_DOWNLOAD:-https://github.com/$REPO/releases/download}
 LATEST=${D2K_UPDATE_LATEST:-https://github.com/$REPO/releases/latest/download}
 KEY=${D2K_UPDATE_KEY:-MCowBQYDK2VwAyEA70oWc2euf9Hzhv/xFeM7AYtlAj6jrZGpvFIxHo97v0w=}

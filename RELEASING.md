@@ -161,7 +161,7 @@ sh scripts/check.sh              # всё остальное
 После выпуска:
 
 ```sh
-curl -fsSL https://github.com/necronicle/d2k/releases/latest/download/latest.json
+curl -fsSL https://github.com/maansuurchick/d2k-solo/releases/latest/download/latest.json
 ```
 
 показывает новый `release_id`. На роутере — кнопка «Проверить» в разделе

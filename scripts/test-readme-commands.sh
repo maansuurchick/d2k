@@ -86,7 +86,7 @@ tool=curl
         [ ! -e "$(cat "$CURL_TARGET")" ]
         # README install goes direct only: no VPS gate, no --proxy, just
         # raw.githubusercontent.com and the partial-download protection.
-        [ "$(cat "$CURL_URL")" = "https://raw.githubusercontent.com/necronicle/d2k/main/scripts/$script.sh" ] \
+        [ "$(cat "$CURL_URL")" = "https://raw.githubusercontent.com/maansuurchick/d2k-solo/main/scripts/$script.sh" ] \
             || { echo "команда $tool $script тянет не тот адрес" >&2; exit 1; }
         [ ! -s "$GATE_LOG" ] || { echo "команда $tool $script идёт через VPS, но должна напрямую" >&2; exit 1; }
         if [ "$script" = install ]; then
