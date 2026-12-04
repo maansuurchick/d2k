@@ -131,14 +131,16 @@ int tg_direct_poll_setup(struct pollfd *fds, int cap, int start) {
         if (!s->active) continue;
         s->client_poll_pos = s->direct_poll_pos = -1;
         if (pos < cap) {
-            short ev = POLLIN | POLLERR | POLLHUP;
+            short ev = POLLERR | POLLHUP;
+            if (s->to_direct_len < TG_DIRECT_CLIENT_BUF) ev |= POLLIN;
             if (s->to_client_len > s->to_client_off) ev |= POLLOUT;
             fds[pos].fd = s->client_fd;
             fds[pos].events = ev;
             s->client_poll_pos = pos++;
         }
         if (pos < cap) {
-            short ev = POLLIN | POLLERR | POLLHUP;
+            short ev = POLLERR | POLLHUP;
+            if (s->to_client_len < TG_DIRECT_IO_BUF) ev |= POLLIN;
             if (s->connect_pending || s->to_direct_len > s->to_direct_off) ev |= POLLOUT;
             fds[pos].fd = s->direct_fd;
             fds[pos].events = ev;
