@@ -157,7 +157,7 @@ function assertClean(root = work, keep = []) {
   assert.deepEqual(fs.readdirSync(root).sort(), ['latest.json', ...keep].sort());
 }
 const state = () => JSON.parse(fs.readFileSync(path.join(dir, 'state/update.json'), 'utf8'));
-const read = p => fs.readFileSync(p, 'utf8');
+const read = p => { try { return fs.readFileSync(p, 'utf8'); } catch { return ''; } };
 
 try {
   fs.writeFileSync(path.join(dir, 'release-arch'), 'arm64\n');

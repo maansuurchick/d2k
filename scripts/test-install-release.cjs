@@ -372,10 +372,15 @@ exit 0`));
     'D2K_SOURCE=ref берёт бинарники из builds/ ветки');
   assert.equal(read(releaseId).trim(), '', 'установка из ветки номера выпуска не знает');
 
+  // Проводник (свой D2K_GATE) тестируется нейтральным адресом, не VPS.
+  const GATE = 'http://198.51.100.77:9444';
+  const releaseUrls = ['http://fixture.test/latest/latest.json', 'http://fixture.test/latest/latest.json.sig',
+    `http://fixture.test/${rid}/d2k-amd64.tar.gz`];
+
   // 8. Проводник недоступен: каждая загрузка повторяется напрямую, установка
   //    не страдает.
   reset();
-  ok(run({ GATE_DOWN: '1' }));
+  ok(run({ D2K_GATE: GATE, GATE_DOWN: '1' }));
   // curl к этому случаю уже «поставлен» прошлым прогоном, поэтому через него
   // идёт и определение арки: проверяется каждая загрузка, а не только выпуск.
   const direct = read(log('curl')).trim().split('\n');
@@ -400,7 +405,7 @@ exit 0`));
   put(path.join(apkEtc, 'repositories.d/customfeeds.list'),
     '# add your custom package feeds here\nhttps://example.org/feed/packages.adb\n', 0o644);
   reset();
-  ok(run({ D2K_OPENWRT_APK_ETC: apkEtc }));
+  ok(run({ D2K_OPENWRT_APK_ETC: apkEtc, D2K_GATE: GATE }));
   assert.match(read(log('apk-gate')), new RegExp(`^${GATE} update$`, 'm'), 'индекс — через проводник');
   assert.match(read(log('apk-gate')),
     new RegExp(`^${GATE} add$`, 'm'), 'пакеты — через проводник');
@@ -413,7 +418,7 @@ exit 0`));
 
   // 11. Проводник лёг и для пакетов: apk ставит напрямую, как прежде.
   reset();
-  ok(run({ D2K_OPENWRT_APK_ETC: apkEtc, GATE_DOWN: '1' }));
+  ok(run({ D2K_OPENWRT_APK_ETC: apkEtc, D2K_GATE: GATE, GATE_DOWN: '1' }));
   assert.match(read(log('apk-gate')), new RegExp(`^${GATE} update$`, 'm'), 'попытка через проводник была');
   assert.match(read(log('apk')), /^add kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle/m,
     'после отказа проводника пакеты ставятся напрямую');

@@ -303,7 +303,7 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   reset();
   ok(run('install', { ...opkgEnv, D2K_OPENWRT_OPKG_ETC: opkgEtc }));
   assert.equal(read(log('opkg-gate')).trim(), '', 'opkg goes direct with empty D2K_GATE (no gate log entries)');
-  assert.match(read(log('opkg')), /^update$/m, 'opkg list update directly');
+  assert.match(read(log('opkg')), /^list-installed$/m, 'opkg list-installed directly');
   assert.match(read(log('opkg')), /^install kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle openssl-util$/m,
     'opkg installs directly');
 

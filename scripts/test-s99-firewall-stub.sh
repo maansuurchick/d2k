@@ -599,7 +599,7 @@ for spec in "D2K_OUT -p tcp -d 198.51.100.77 --dport 9444 -j RETURN" \
 done
 if rules ip6tables mangle | grep -q '198.51.100.77'; then fail "ip6tables must not carry an IPv4 gate rule"; fi
 FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -D D2K_OUT -p tcp -d 198.51.100.77 --dport 9444 -j RETURN
-if S99_SNIPPET='fw_installed' s99; then fail "a lost gate exclusion went unnoticed"; fi
+if S99_SNIPPET='fw_installed' s99 D2K_GATE=198.51.100.77:9444; then fail "a lost gate exclusion went unnoticed"; fi
 S99_SNIPPET='fw_up' s99 D2K_GATE=198.51.100.77:9444 || fail "fw_up did not restore the gate exclusion"
 S99_SNIPPET='fw_down' s99
 rm -rf "$TMP/fw"; mkdir -p "$TMP/fw"
