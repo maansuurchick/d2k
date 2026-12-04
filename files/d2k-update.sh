@@ -25,7 +25,7 @@ AUTOUPDATE=1
 REPO=${D2K_REPO:-necronicle/d2k}
 DOWNLOAD=${D2K_UPDATE_DOWNLOAD:-https://github.com/$REPO/releases/download}
 LATEST=${D2K_UPDATE_LATEST:-https://github.com/$REPO/releases/latest/download}
-KEY=${D2K_UPDATE_KEY:-MCowBQYDK2VwAyEAqZkq/DsxeFJ1MCEEyFa7yzm80XiWf+cHPR1JsybbMPQ=}
+KEY=${D2K_UPDATE_KEY:-MCowBQYDK2VwAyEA70oWc2euf9Hzhv/xFeM7AYtlAj6jrZGpvFIxHo97v0w=}
 INIT=${D2K_INIT:-/opt/etc/init.d/S99d2k}
 SBIN=${D2K_SBIN:-/opt/sbin}
 NDM_HOOK=${D2K_NDM_HOOK:-/opt/etc/ndm/netfilter.d/001-d2k.sh}
