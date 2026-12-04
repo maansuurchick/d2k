@@ -55,7 +55,14 @@ static void dc_mark_failed(const uint8_t ip[4], uint64_t now) {
     for (int i = 0; i < failmem_count; i++) {
         if (!memcmp(failmem[i].ip, ip, 4)) { failmem[i].failed_at_ms = now; return; }
     }
-    int slot = failmem_count < TG_DIRECT_FAIL_MEMORY_MAX ? failmem_count++ : 0;
+    int slot;
+    if (failmem_count < TG_DIRECT_FAIL_MEMORY_MAX) {
+        slot = failmem_count++;
+    } else {
+        slot = 0;
+        for (int j = 1; j < TG_DIRECT_FAIL_MEMORY_MAX; j++)
+            if (failmem[j].failed_at_ms < failmem[slot].failed_at_ms) slot = j;
+    }
     memcpy(failmem[slot].ip, ip, 4);
     failmem[slot].failed_at_ms = now;
 }
@@ -106,7 +113,8 @@ int tg_direct_start(const tg_direct_config *cfg, int client_fd,
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     memcpy(&a.sin_addr, ipv4, 4);
-    if (connect(dfd, (struct sockaddr *)&a, sizeof a) != 0 && errno != EINPROGRESS) {
+    int conn_rc = connect(dfd, (struct sockaddr *)&a, sizeof a);
+    if (conn_rc != 0 && errno != EINPROGRESS) {
         close(dfd); close(client_fd); return 1;
     }
 
@@ -117,7 +125,7 @@ int tg_direct_start(const tg_direct_config *cfg, int client_fd,
     s->direct_fd = dfd;
     memcpy(s->ip, ipv4, 4);
     s->port = port;
-    s->connect_pending = 1;
+    s->connect_pending = (conn_rc != 0);
     s->probed = 0;
     s->probe_deadline_ms = now_ms + cfg->direct_timeout_ms;
     s->client_poll_pos = s->direct_poll_pos = -1;
@@ -155,10 +163,15 @@ static void flush_to_direct(dsess *s, uint64_t now) {
         ssize_t n = send(s->direct_fd, s->to_direct + s->to_direct_off,
                          s->to_direct_len - s->to_direct_off, 0);
         if (n > 0) { s->to_direct_off += (size_t)n; continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
         fail_session(s, now); return;
     }
-    s->to_direct_len = s->to_direct_off = 0;
+    if (s->to_direct_off > 0) {
+        size_t rem = s->to_direct_len - s->to_direct_off;
+        if (rem > 0) memmove(s->to_direct, s->to_direct + s->to_direct_off, rem);
+        s->to_direct_len = rem;
+        s->to_direct_off = 0;
+    }
 }
 
 static void flush_to_client(dsess *s) {
@@ -166,10 +179,15 @@ static void flush_to_client(dsess *s) {
         ssize_t n = send(s->client_fd, s->to_client + s->to_client_off,
                          s->to_client_len - s->to_client_off, 0);
         if (n > 0) { s->to_client_off += (size_t)n; continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
         close_session(s); return;
     }
-    s->to_client_len = s->to_client_off = 0;
+    if (s->to_client_off > 0) {
+        size_t rem = s->to_client_len - s->to_client_off;
+        if (rem > 0) memmove(s->to_client, s->to_client + s->to_client_off, rem);
+        s->to_client_len = rem;
+        s->to_client_off = 0;
+    }
 }
 
 static void service(dsess *s, short cre, short dre, uint64_t now) {

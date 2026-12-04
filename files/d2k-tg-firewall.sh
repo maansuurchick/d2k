@@ -90,9 +90,11 @@ ensure4() {
         ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
     done
     # Прямые пробы d2ktg (SO_MARK) не должны попасть в OUTPUT-редирект и
-    # зациклиться на слушателе. Правило вставляется перед редиректом.
-    ipt -t nat -C OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null ||
-        ipt -t nat -I OUTPUT 1 -p tcp -m mark --mark "$MARK/$MARK" -j RETURN || return 1
+    # зациклиться на слушателе. Правило вставляется перед редиректом и
+    # ограничено Telegram-адресами (иначе mark 44 обходил бы редирект для
+    # любого назначения).
+    ipt -t nat -C OUTPUT -p tcp --dport 443 -m set --match-set "$SET4" dst -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null ||
+        ipt -t nat -I OUTPUT 1 -p tcp --dport 443 -m set --match-set "$SET4" dst -m mark --mark "$MARK/$MARK" -j RETURN || return 1
 }
 
 ensure6() {
@@ -136,8 +138,8 @@ ipt_stop() {
             ipt -t nat -D "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || break
         done
     done
-    while ipt -t nat -C OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null; do
-        ipt -t nat -D OUTPUT -p tcp -m mark --mark "$MARK/$MARK" -j RETURN || break
+    while ipt -t nat -C OUTPUT -p tcp --dport 443 -m set --match-set "$SET4" dst -m mark --mark "$MARK/$MARK" -j RETURN 2>/dev/null; do
+        ipt -t nat -D OUTPUT -p tcp --dport 443 -m set --match-set "$SET4" dst -m mark --mark "$MARK/$MARK" -j RETURN || break
     done
     if command -v ip6tables >/dev/null 2>&1; then
         for chain in FORWARD OUTPUT; do
