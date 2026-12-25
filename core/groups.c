@@ -187,6 +187,14 @@ static int election_wins(const d2k_group_state *s,const char *suffix,
         (count>elected->evidence_count || (count==elected->evidence_count &&
         (at>elected->at || (at==elected->at && strcmp(plan,elected->plan_id)<0)))));
 }
+/* Public-suffix names whose subdomains share one ISP route anyway: the PSL
+   boundary keeps them apart, while the family vote is what the route needs. */
+static const char *const family_aliases[]={"googleapis.com",NULL};
+static int alias_suffix(const char *suffix) {
+    for(size_t i=0; family_aliases[i]; i++)
+        if(!strcmp(suffix,family_aliases[i])) return 1;
+    return 0;
+}
 static int derive_group(const d2k_group_state *s,const d2k_group_observation *o,
                         d2k_domain_group *out) {
     if(!(o->evidence&D2K_GROUP_BLOCKED_CONFIRMED)) return 0;
@@ -194,7 +202,9 @@ static int derive_group(const d2k_group_state *s,const d2k_group_observation *o,
     if(d2k_domain_base(o->name,base)) return 0;
     const char *suffix=strchr(o->name,'.');
     unsigned best_count=0; int64_t best_at=0;
-    while(suffix && strlen(++suffix)>=strlen(base)) {
+    while(suffix && suffix[1]) {
+        suffix++;
+        if(strlen(suffix)<strlen(base) && !alias_suffix(suffix)) break;
         int64_t at=0; unsigned count=votes(s,suffix,o,&at);
         if(count) { strcpy(best,suffix); best_count=count; best_at=at; }
         suffix=strchr(suffix,'.');
