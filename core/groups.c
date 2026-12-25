@@ -154,14 +154,13 @@ static int member(const char *name,const char *suffix) {
    direct path instead of inheriting an unverified plan. */
 static unsigned votes(const d2k_group_state *s,const char *suffix,
                        const d2k_group_observation *seed,int64_t *latest) {
-    unsigned live=0,stale=0; *latest=0;
+    unsigned live=0,stale=0; *latest=0; (void)seed;
     for(size_t i=0;i<s->n_observations;i++) {
         const d2k_group_observation *o=&d2k_group_rows(s)[i];
         if(!d2k_group_key_same(&o->key,&seed->key) || !member(o->name,suffix)) continue;
         if((o->evidence&D2K_GROUP_DIRECT_CLEAR) &&
            !(o->evidence&D2K_GROUP_ADMITTED_EXCEPTION)) return 0;
-        if(!o->handshake_only && (o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) && strcmp(o->name,suffix) &&
-           !strcmp(o->plan_id,seed->plan_id)) {
+        if(!o->handshake_only && (o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) && strcmp(o->name,suffix)) {
             if(o->evidence&(D2K_GROUP_PLAN_FAILED|D2K_GROUP_DIRECT_CLEAR)) { stale++; continue; }
             live++; if(o->at>*latest) *latest=o->at;
         }

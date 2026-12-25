@@ -1,0 +1,46 @@
+# Build the arm (arm-linux-musleabi, soft-float) binaries for the Jeton router.
+name: build-arm
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  ZIG_VERSION: '0.16.0'
+  ZIG_SHA256: '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+  ZIG_MIPS64EL_VERSION: '0.14.1'
+  ZIG_MIPS64EL_SHA256: '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c'
+jobs:
+  build-arm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          sha256: ${{ env.ZIG_SHA256 }}
+          mips64el-version: ${{ env.ZIG_MIPS64EL_VERSION }}
+          mips64el-sha256: ${{ env.ZIG_MIPS64EL_SHA256 }}
+      - name: Build d2kd, d2kc and d2kpanel (arm)
+        env:
+          ARCH: arm
+        run: |
+          set -euo pipefail
+          . scripts/build-target.sh
+          mkdir -p out
+          for component in datapath core panel; do
+            make -C "$component" release ARCH="$ARCH" TARGET="$TARGET" \
+              TARGET_FLAGS="$TARGET_FLAGS" ZIG="$BUILD_ZIG" BUILDDIR="$PWD/out" \
+              COMMIT="$GITHUB_SHA" BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" DIRTY=0 \
+              RELEASE_ID=ci VERSION=ci
+          done
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: d2k-arm
+          path: out/
+          retention-days: 7
