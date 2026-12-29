@@ -41,6 +41,7 @@ docs/superpowers/
 datapath/*
 !datapath/*.c
 !datapath/*.h
+!datapath/tcp16_ranges.inc
 !datapath/Makefile
 # Единственный сценарий в datapath: Linux-тест предела длины посылки в своём
 # сетевом пространстве имён (make test-raw-cap-linux); остальные *.sh — в scripts/.
@@ -53,6 +54,7 @@ core/*
 !core/*.c
 !core/*.h
 !core/doh_h2.inc
+!core/https_h2.inc
 !core/dns_question_wire.inc
 !core/google_prefixes.inc
 !core/sched_dns.inc

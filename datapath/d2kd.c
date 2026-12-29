@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -61,6 +61,7 @@
 #include "d2k_quic.h"
 #include "d2k_lateobs.h"
 #include "d2k_latewatch.h"
+#include "d2k_preflight_lease.h"
 #include "d2k_lwexec.h"
 #include "d2k_lwrules.h"
 #include "d2k_record_reply_rules.h"
@@ -1032,6 +1033,26 @@ static void late_addr_hook(void *ctx, const d2k_addr_probe_flow *flow, uint64_t 
     if (installed) { (void)d2k_lw_trial_add(&lwt, &t, expires_ns, now_ns()); } else { d2k_lw_trial_del(&lwt, &t, now_ns()); }
 }
 
+static void late_completed(uint64_t now) {
+    d2k_lw_done result;
+    while(d2k_lwexec_poll(lwx,&result))d2k_lw_complete(&lwt,&result,now);
+}
+
+static void late_rx_hook(const d2k_pf_scope *s,uint16_t sport,const uint8_t id[16],uint64_t until) {
+    if(!lwx)return;
+    d2k_ct_tuple t={.family=s->family,.proto=6};
+    memcpy(t.src,s->client,s->family==6?16:4);
+    memcpy(t.dst,s->server,s->family==6?16:4);
+    memcpy(t.sport_be,&sport,2);
+    memcpy(t.dport_be,&s->server_port,2);
+    uint64_t now=now_ns();
+    /* The install may be complete in the kernel, awaiting the next sweep.
+       Consume that receipt before release so a fast download does not spend
+       the rest of the second in NFQUEUE. No polling on ordinary packets. */
+    if(!until)late_completed(now);
+    d2k_lw_rx(&lwt,&t,id,until,now);
+}
+
 static void late_name_hook(void *ctx, const uint8_t *name, size_t len, uint8_t transport, uint8_t family,
                            uint16_t sport_be, uint64_t expires_ns, int installed) {
     (void)ctx; (void)transport;
@@ -1234,13 +1255,14 @@ static void http80_cut(void *ctx, const d2k_http80_res *r) {
 }
 
 static int http80_step(d2k_nfq *q, d2k_raw *raw, d2k_ctl *ctl, uint32_t id,
-                       const uint8_t *p, size_t n, uint64_t t, uint64_t kstamp, d2k_http80_res *observation) {
+                       const uint8_t *p, size_t n, uint64_t t, uint64_t kstamp,
+                       uint32_t route_gate, d2k_http80_res *observation) {
     if (!http80) { return 0; }
     static uint8_t out[D2K_HTTP80_TARGET_MAX + 1024];
     static uint8_t rst[128];
     char err[200];
     d2k_http80_res r;
-    d2k_http80_packet(http80, p, n, t, kstamp, raw ? out : NULL, raw ? sizeof out : 0,
+    d2k_http80_packet(http80, p, n, t, kstamp, route_gate, raw ? out : NULL, raw ? sizeof out : 0,
                       rst, sizeof rst, &r);
     *observation=r;
     if (r.response == D2K_HTTP80_CUT) { http80_cut(ctl, &r); }
@@ -1502,6 +1524,9 @@ static void print_stats(const d2k_session *s, const d2k_sched *sched,
            d2k_plantab_shape_misses(d2k_session_plans((d2k_session *)s)));
     printf("планов по целям %zu из %zu\n",
            d2k_session_plan_count(s), d2k_session_plan_capacity(s));
+    const d2k_plantab *areas = d2k_session_plans((d2k_session *)s);
+    printf("семейств %zu, исключений %zu\n",
+           d2k_plantab_suffix_count(areas), d2k_plantab_bypass_count(areas));
     for (size_t i = 0; i < n_reasons; i++) {
         printf("  пропуск «%s»: %" PRIu64 "\n", reasons[i].text, reasons[i].n);
     }
@@ -1692,6 +1717,7 @@ static int send_result(d2k_session *sess, d2k_raw *raw, d2k_sched *sched,
         at += (uint64_t)res.out[k].delay_us * NS_PER_US;
         const uint8_t *p = obuf + res.out[k].off;
         size_t plen = res.out[k].len;
+        int queued;
         if (at <= t) {
             if (d2k_raw_send(raw, p, plen, err, sizeof err) != 0) {
                 int send_errno = errno;
@@ -1733,8 +1759,20 @@ static int send_result(d2k_session *sess, d2k_raw *raw, d2k_sched *sched,
             if (res.applied) {
                 d2k_session_sent(sess, t, &res.key, res.execution_id);
             }
-        } else if (d2k_sched_push_serial(sched, at, p, plen,
-                                  res.applied ? &res.key : NULL, res.execution_id) != 0) {
+        } else if ((queued = raw && res.applied
+                       ? d2k_sched_push_routed(sched, at, p, plen, &res.key, res.execution_id)
+                       : d2k_sched_push_serial(sched, at, p, plen,
+                                              res.applied ? &res.key : NULL, res.execution_id)) != 0) {
+            /* Leave enough context to match the controller's local refusal.
+               Log early occurrences and then powers of two under load. */
+            uint64_t count = d2k_sched_refusals(sched);
+            if (count <= 16 || !(count & (count - 1))) {
+                fprintf(stderr, "d2kd: отказ отложенной отправки (%s), байт %zu, в очереди %zu, "
+                        "порты %u/%u, execution=%" PRIu64 ", отказов %" PRIu64 "\n",
+                        queued == -1 ? "не хватает ячеек" : "размер посылки",
+                        plen, d2k_sched_count(sched), (unsigned)res.key.low_port,
+                        (unsigned)res.key.high_port, res.execution_id, count);
+            }
             st.send_fail++;
             output_failed = 1;
             if (res.applied &&
@@ -2494,6 +2532,7 @@ int main(int argc, char **argv) {
             cx.raw_measure_hook=raw_measure_hook;
             cx.addr_probe_hook = late_addr_hook;
             cx.name_probe_hook = late_name_hook;
+            d2k_rx_trial_watch(d2k_session_plans(sess),late_rx_hook);
             cx.late_observe_hook = late_observe_hook;
             cx.peer_closed_hook = late_peer_closed;
             cx.probe_hook_ctx = &cx;
@@ -3027,7 +3066,7 @@ int main(int argc, char **argv) {
                         !(probe_mark && np.have_mark && np.mark == probe_mark) &&
                         http80_step(q, mode == MODE_APPLY ? raw : NULL, ctl, np.id,
                                     np.payload, np.payload_len, t,
-                                    np.have_tstamp ? np.tstamp_ns : 0, &http_observation)) {
+                                    np.have_tstamp ? np.tstamp_ns : 0, route_gate, &http_observation)) {
                         continue;
                     }
 
@@ -3558,7 +3597,7 @@ int main(int argc, char **argv) {
                         if (d2k_preflight_path_complete_on(sess,np.payload,np.payload_len,t,&pf_io,preflight_path))
                             fprintf(stderr,"d2kd: preflight cleanup send failed\n");
                     }
-                    if(!controller_probe && np.have_payload && !np.truncated) {
+                    if(!route_gate && !controller_probe && np.have_payload && !np.truncated) {
                         d2k_http80_delivered(http80,np.payload,np.payload_len,
                             !original_failed && !delayed_originals && verdict==D2K_NF_ACCEPT,
                             &http_observation);
@@ -3574,7 +3613,7 @@ int main(int argc, char **argv) {
                     }
                     /* One live-request result after the actual raw sends and
                        NFQUEUE verdict. PREPARED alone is never success. */
-                    if (!controller_probe && np.have_payload && !np.truncated) {
+                    if (!route_gate && !controller_probe && np.have_payload && !np.truncated) {
                         d2k_http_trace_outcome outcome = {
                             .apply = mode == MODE_APPLY,
                             .output_failed = output_failed,
@@ -3714,8 +3753,7 @@ int main(int argc, char **argv) {
             d2k_record_rules_sweep(record_rules, d2k_session_record_owner, sess);
             d2k_lowport_rules_tick(lowport_rules, t);
             if (lwx) {
-                d2k_lw_done lwd;
-                while (d2k_lwexec_poll(lwx, &lwd)) { d2k_lw_complete(&lwt, &lwd, t); }
+                late_completed(t);
                 d2k_lw_tick(&lwt, t, ctl && d2k_ctl_peer_fd(ctl) < 0);
             }
             /* Окно следования — миллисекунды: всё старше и из прежних пачек

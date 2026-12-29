@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -97,6 +97,23 @@ typedef struct d2k_plantab d2k_plantab;
 #define D2K_BIND_ADDR 2
 #define D2K_BIND_SUFFIX 3
 #define D2K_BIND_FLOW 4
+#define D2K_BIND_TCP16 5
+
+/* Network leases cover TCP/443 only. A non-zero client port reserves a
+ * controller trial for just that connected socket, never a LAN client. */
+typedef struct {
+    uint8_t family,shape;
+    uint16_t sport_be;
+    uint8_t src[16],dst[16];
+    uint32_t asn;
+} d2k_tcp16_scope;
+int d2k_tcp16_install(d2k_plantab *,const d2k_tcp16_scope *,uint64_t now_ns,
+    uint32_t lease_ms,const uint8_t id[16],d2k_plan *);
+const d2k_plan *d2k_tcp16_find(const d2k_plantab *,const uint8_t *name,size_t len,
+    const uint8_t *src,const uint8_t *dst,uint8_t family,uint8_t shape,
+    uint16_t probe_sport_be,uint16_t dport_be,uint64_t now_ns);
+int d2k_tcp16_collect(const d2k_plantab *,const uint8_t *src,const uint8_t *dst,
+    uint8_t family,uint16_t probe_sport_be,uint16_t dport_be,uint64_t now_ns);
 typedef struct {
     uint64_t generation;
     uint8_t kind, family, shape, temporary;
@@ -305,9 +322,10 @@ void         d2k_plantab_clear_probes(d2k_plantab *t);
 #define D2K_PLAN_SHAPE_DNS 9
 
 /* Learned areas never consume/evict exact bindings. Set owns p on all paths,
- * like set_name_family. Exceptions are exact and context-specific. */
-#define D2K_PLAN_SUFFIX_MAX 64
-#define D2K_PLAN_BYPASS_MAX 256
+ * like set_name_family. Exceptions are exact and context-specific. Both
+ * tables grow on demand. Failure to grow returns -1 without eviction. */
+size_t d2k_plantab_suffix_count(const d2k_plantab *);
+size_t d2k_plantab_bypass_count(const d2k_plantab *);
 int d2k_plantab_set_suffix_family(d2k_plantab *, const uint8_t *, size_t,
     uint64_t, d2k_plan *, uint8_t shape, uint8_t family);
 int d2k_plantab_del_suffix_family(d2k_plantab *, const uint8_t *, size_t,
@@ -417,7 +435,9 @@ const d2k_plan *d2k_plantab_find_addr_probe(
  * same LAN client address, the same server address and UDP port, any client
  * port — the next call or rejoin from that client to that voice endpoint.
  * find_addr_probe never returns wildcard entries. */
-/* 03.12.2026: discord_class разрешает общий план при смене сервера. */
+/* discord_class permits a class lease as a fallback. A matching trial
+ * wins first. Before returning the lease, prefer a confirmed voice endpoint
+ * for this family, address and port, with its own token (zero if unbound). */
 const d2k_plan *d2k_plantab_find_voice_probe(
     d2k_plantab *t, const d2k_addr_probe_flow *flow, uint64_t now_ns,
     uint8_t trial_id_out[D2K_TRIAL_ID_LEN], int discord_class);

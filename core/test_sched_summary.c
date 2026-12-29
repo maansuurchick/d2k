@@ -1,12 +1,24 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
-/* Exercise production terminal/reset paths without creating a network worker. */
+/* Most cases capture a launch. The HTTP retry uses a real thread with stub I/O. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#include <pthread.h>
+#include <poll.h>
+static int summary_thread_create(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
 #define pthread_create summary_thread_create
 #define d2k_verify_probe_ech_origin_on summary_ech_probe
 #define d2k_verify_doh_on summary_doh_probe
@@ -20,11 +32,11 @@
 #include "d2k_quic_arms.h"
 #include "d2k_plantlv.h"
 
-static int capture_spawn;
+static int capture_spawn, real_spawn;
 static worker_arg *captured_worker;
 int summary_thread_create(pthread_t *thread, const pthread_attr_t *attr,
                           void *(*start)(void *), void *arg) {
-    (void)thread; (void)attr; (void)start; (void)arg;
+    if (real_spawn) return pthread_create(thread,attr,start,arg);
     /* Аргумент — слот задачи (task_slot.worker): не освобождается. */
     if (capture_spawn) { captured_worker = arg; return 0; }
     return EAGAIN;
@@ -64,6 +76,8 @@ static void collect(void *ctx, const char *line) {
    путь, который уже наблюдался у этой цели (vol_cut_path). Проба в сеть не
    ходит: предмет проверки — какой путь спрашивает планировщик. */
 static const char *vol_cut_path;
+static const char *vol_challenge_path;
+static const char *vol_silent_path;
 static char vol_asked[4][512];
 static int vol_asks;
 static d2k_vol_result vol_answer_for(const char *path) {
@@ -73,8 +87,15 @@ static d2k_vol_result vol_answer_for(const char *path) {
     vol_asks++;
     r.verdict = D2K_VOL_PASSED;
     r.at_kb = 40;
-    if (path && vol_cut_path && !strcmp(path, vol_cut_path)) {
+    if (path && vol_silent_path && !strcmp(path, vol_silent_path)) {
+        r.rx_cut = r.rx_wire_basis = r.rx_silent_after_handshake = 1;
+    } else if (path && vol_challenge_path && !strcmp(path, vol_challenge_path)) {
+        r.rx_challenge=1;
+        r.rx_unmeasured=1;
+        snprintf(r.rx_reason, sizeof r.rx_reason, "identity-1 HTTP 403 challenge 3251/5164 complete=0");
+    } else if (path && vol_cut_path && !strcmp(path, vol_cut_path)) {
         r.rx_cut = 1; r.rx_compressed_complete = 1; r.rx_at_kb = 15;
+        r.range_len = d2k_volume_range_for_path(path);
         snprintf(r.measured_path, sizeof r.measured_path, "%s", path);
         snprintf(r.rx_reason, sizeof r.rx_reason, "обрыв 15985/15968, gzip завершился");
     } else {
@@ -1306,15 +1327,34 @@ static void silent_http_log(void) {
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
 }
+static void refusal_context(void) {
+    for(int exhausted=0;exhausted<2;exhausted++) {
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        t->state=T_VERIFY_WAIT;t->n_plans=t->next_plan=1;
+        strcpy(t->plans[0],"test-plan");
+        t->report_id=385;t->ver.local_port=49589;t->probe_sport_be=htons(44333);
+        t->unsent_code=D2K_REFUSE_QUEUE;
+        if(exhausted) t->unsent_tries=SCHED_UNSENT_RETRIES;
+        CHECK(local_refusal_verdict(s,t)==(exhausted?2:1));
+        CHECK(strstr(rows,"причина 2") && strstr(rows,"очередь отложенной отправки"));
+        CHECK(strstr(rows,"id=385") && strstr(rows,"plan-") && strstr(rows,"порт зонда 49589"));
+        CHECK(!t->unsent_code && !t->n_pending_rank && !t->n_own_tried);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 static void retry_http_after_tls(void) {
     d2k_sched_tcp_fn base=d2k_sched_tcp_base_hook;
     d2k_sched_vol_fn volume=d2k_sched_vol_hook;
     d2k_sched_tcp_base_hook=retry_clear;d2k_sched_vol_hook=retry_volume;
     d2k_sched_ver_fn rx=d2k_sched_rx_ver_hook,generic=d2k_sched_ver_hook;
     d2k_sched_rx_ver_hook=rx_worker_probe;d2k_sched_ver_hook=generic_worker_probe;
-    for(int form=0;form<3;form++) for(int mode=0;mode<7;mode++) {
+    for(int form=0;form<3;form++) for(int mode=0;mode<8;mode++) {
         int legacy=form==1;
         d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        rows[0]=0;d2k_sched_set_say(s,collect,NULL);
         task *t=fixture(s);
         t->trigger_shape=legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN;
         t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
@@ -1342,19 +1382,27 @@ static void retry_http_after_tls(void) {
         const char *text="d2k-plan 1 5\nproto tcp tls\nsplit payload_start +1\norder forward\n";
         CHECK(!bind_confirmed(&cat,b->id,"retry-plan",text,"tls","donor.example","name",6,4,
             legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
-        retry_volume_calls=0;captured_worker=NULL;capture_spawn=1;
+        retry_volume_calls=0;real_spawn=1;
         s->plan_news=1;s->plan_gen++;plan_news_tick(s,1000);
+        real_spawn=0;
         t=task_of(s,"summary.example",6,4);
-        CHECK(t && captured_worker && t->own_first==1);
-        if(t && captured_worker) {
+        CHECK(t && t->th_live && t->own_first==1);
+        if(t && t->th_live) {
             progress_sink saved=g_progress_sink;
-            worker_run(captured_worker);
-            g_progress_sink=saved;t->th_live=0;
+            struct pollfd p={d2k_sched_wake_fd(s),POLLIN,0};
+            CHECK(poll(&p,1,5000)==1);
+            pthread_mutex_lock(&s->mu);
+            CHECK(t->res_ready && !t->stop);
+            if(mode==7) t->stop=1; /* genuine cancellation after publication */
+            pthread_mutex_unlock(&s->mu);
             d2k_sched_tick(s,1010);
-            CHECK(retry_volume_calls==(mode<4 || mode==6));
+            CHECK(!t->th_live && s->memory.workers_joined==1 && !s->memory.worker_join_errors);
+            CHECK(retry_volume_calls==(mode<4 || mode>=6));
             CHECK(c->until_ms==until && !c->n_failed_plans);
             if(!mode) {
                 CHECK(t->state==T_PLANNING && t->own_first==2 && t->n_plans==1);
+            }
+            if(!mode && t->state==T_PLANNING) {
                 CHECK(t->vol.rx_silent_after_handshake && !t->vol.rx_tls_unavailable);
                 CHECK(!c->retry_base_clear);
                 /* Exercise the candidate verifier too. A handshake alone
@@ -1365,12 +1413,250 @@ static void retry_http_after_tls(void) {
                 rx_worker_calls=generic_worker_calls=0;
                 worker_run(a);free(a);g_progress_sink=saved;
                 CHECK(rx_worker_calls==1 && !generic_worker_calls && !t->ver_ok);
-            } else CHECK(c->retry_base_clear && t->state!=T_PLANNING);
+            } else if(mode==7) {
+                CHECK(!c->retry_base_clear && t->state!=T_PLANNING);
+                CHECK(strstr(rows,"фоновая проверка отменена"));
+            } else if(mode) {
+                CHECK(c->retry_base_clear && t->state!=T_PLANNING);
+                if(mode==4) CHECK(strstr(rows,"ресурс изменился"));
+                if(mode==1) CHECK(strstr(rows,"ответ получен полностью"));
+                if(mode==3) CHECK(strstr(rows,"короткий ответ HTTP 403"));
+            }
         }
-        capture_spawn=0;d2k_sched_free(s);d2k_catalog_free(&cat);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
     }
     d2k_sched_rx_ver_hook=rx;d2k_sched_ver_hook=generic;
     d2k_sched_tcp_base_hook=base;d2k_sched_vol_hook=volume;
+}
+
+/* Real TCP handshake up to the ClientHello. The listener never holds a
+   credential or sends a TLS response, and it is confined to loopback. */
+typedef struct { int listener; uint8_t bytes[4096];size_t n;uint16_t source; } hello_peer;
+static void *read_probe_hello(void *p) {
+    hello_peer *peer=p;
+    struct pollfd wait={peer->listener,POLLIN,0};
+    if(poll(&wait,1,2000)<=0)return NULL;
+    struct sockaddr_in source={0};socklen_t len=sizeof source;
+    int fd=accept(peer->listener,(struct sockaddr *)&source,&len);
+    if(fd<0)return NULL;
+    peer->source=source.sin_port;
+    size_t need=5;
+    while(peer->n<need && need<=sizeof peer->bytes) {
+        wait.fd=fd;
+        if(poll(&wait,1,2000)<=0)break;
+        ssize_t n=read(fd,peer->bytes+peer->n,need-peer->n);
+        if(n<=0)break;
+        peer->n+=(size_t)n;
+        if(peer->n==5)need=5u+((size_t)peer->bytes[3]<<8)+peer->bytes[4];
+    }
+    close(fd);return NULL;
+}
+static d2k_vol_result actual_rx_get(const char *ip,uint16_t port,const char *name,
+    int plain,int legacy,size_t wire,uint32_t mark) {
+    (void)plain;(void)mark;
+    d2k_ver_result r=d2k_verify_probe_path_range_on(-1,ip,port,name,1000,wire,legacy,0,0,NULL,0);
+    d2k_verify_close(&r);return (d2k_vol_result){.probes=1};
+}
+/* With no flow key, the probe still uses its profile. Switching to or
+ * from a client's own form changes the probe even at the same length. */
+static void snapshot_volume_reuse(void) {
+    d2k_sched_vol_fn saved=d2k_sched_vol_hook;
+    d2k_sched_vol_hook=stub_vol_root;
+    enum { PROFILE_AGAIN, ADOPT_CLIENT, DROP_CLIENT };
+    for(int mode=PROFILE_AGAIN;mode<=DROP_CLIENT;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        task *t=fixture(s);
+        s->meas_limit=0; /* keep the remeasurement queued, no worker */
+        t->trigger_flow=(d2k_flowkey){.family=4,.transport=6,.a_port=48001,.b_port=443};
+        inet_pton(AF_INET,"192.0.2.25",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        if(mode==ADOPT_CLIENT)s->tcp_shape_flow[0]=t->trigger_flow;
+        if(mode==DROP_CLIENT)t->trig_own=t->trig_snapped=1;
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,s->tcp_shape[0],
+                                      sizeof s->tcp_shape[0],&s->tcp_shape_len[0]));
+        vol_asks=0;
+        worker_volume(s,t,(d2k_hello){.bytes=s->tcp_shape[0],.len=s->tcp_shape_len[0]});
+        CHECK(vol_asks==1);
+        remeasure_snapped(s,t,s->tcp_shape[0],s->tcp_shape_len[0]);
+        CHECK(!!t->trig_own==(mode==ADOPT_CLIENT));
+        worker_volume(s,t,(d2k_hello){.bytes=t->trig,.len=t->trig_len});
+        CHECK(vol_asks==(mode==PROFILE_AGAIN ? 1 : 2));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_vol_hook=saved;
+}
+
+static void cached_client_form(void) {
+    for(int i=0;i<5;i++) {
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        task *t=fixture(s);
+        t->trigger_flow=(d2k_flowkey){.a_port=48001,.b_port=443,.family=4,.transport=6};
+        inet_pton(AF_INET,"192.0.2.25",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        d2k_ev e={.family=4,.transport=6,.low_port=48001,.high_port=443};
+        memcpy(e.low_ip,t->trigger_flow.a_ip,4);memcpy(e.high_ip,t->trigger_flow.b_ip,4);
+        if(i==1)e.low_port++;
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,e.shape,sizeof e.shape,&e.shape_len));
+        if(i!=2) {
+            e.kind=D2K_EV_CLIENT_TCP;e.tcp_options_len=1;e.tcp_options[0]=1;
+            d2k_sched_event(s,&e);
+            e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+        }
+        /* ARM_SHAPE returns an unkeyed reply on wire 34. It may be
+           byte-identical, for a different port, unavailable, or replaced. */
+        memset(e.low_ip,0,16);memset(e.high_ip,0,16);e.low_port=e.high_port=0;
+        if(i==3)e.shape[11]^=1;
+        if(i==4)s->now_ms+=601000;
+        e.kind=D2K_EV_CLIENT_TCP;e.tcp_options[0]=0;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+        CHECK(!fill_hellos(s,t));
+        CHECK(!!t->trig_own==(i==0));
+        if(!i)CHECK(t->client_opts_known && t->client_opts_len==1 && t->client_opts[0]==1);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+/* #86. The first and last Chrome connections had equally long records.
+ * A request for the latest shape by name returned the third, without a key. */
+static void parallel_client_forms(void) {
+    enum { FIRST, MIDDLE, LAST, QUEUED, V6, PLAIN, NO_OPTS, LONG_HELLO,
+           OTHER_CLIENT, OTHER_ADDR, OTHER_PORT, OTHER_NAME, EXPIRED, REUSED, NEW_FLOW,
+           STALE_LAST, REUSED_LAST, EVICTED };
+    for(int mode=FIRST;mode<=EVICTED;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        task *t=fixture(s);
+        int v6=mode==V6,plain=mode==PLAIN;
+        uint8_t family=v6?6:4;
+        int which=mode==MIDDLE?1:(mode==LAST || mode==STALE_LAST || mode==REUSED_LAST)?2:0;
+        t->family=family;
+        if(v6)strcpy(t->ip,"2001:db8::2");
+        t->trigger_flow=(d2k_flowkey){.family=family,.transport=6,.a_port=48001+which,.b_port=443};
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::1":"192.0.2.25",t->trigger_flow.a_ip);
+        inet_pton(v6?AF_INET6:AF_INET,t->ip,t->trigger_flow.b_ip);
+        t->trigger_code=D2K_SUSPECT_TCP_STALL;t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->trigger_shape=plain?D2K_SHAPE_MODERN:D2K_LINK_SHAPE_ECH_TCP;
+        t->rx_volume_only=1;
+        d2k_ev e={.family=family,.transport=6,.high_port=443};
+        memcpy(e.low_ip,t->trigger_flow.a_ip,16);memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+        uint8_t wanted[4096];size_t wanted_len=0;
+        for(int i=0;i<3;i++) {
+            e.low_port=48001+i;
+            if(i==0 && mode==OTHER_CLIENT)e.low_ip[3]++;
+            if(i==0 && mode==OTHER_ADDR)e.high_ip[3]++;
+            if(i==0 && mode==OTHER_PORT)e.high_port++;
+            const char *name=i==0 && mode==OTHER_NAME?"other.example":t->name;
+            if(plain) {
+                CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,name,e.shape,sizeof e.shape,&e.shape_len));
+            } else {
+                size_t base=0, size=i==1?1932:(mode==LONG_HELLO?4096:1964);
+                CHECK(!retry_offer(name,0,e.shape,sizeof e.shape,&base) && base<size);
+                CHECK(!retry_offer(name,size-base,e.shape,sizeof e.shape,&e.shape_len) && e.shape_len==size);
+            }
+            e.shape[14]=(uint8_t)(42+i);
+            if(i==which) { wanted_len=e.shape_len;memcpy(wanted,e.shape,wanted_len); }
+            e.tcp_options_len=i+1;memset(e.tcp_options,1,e.tcp_options_len);
+            if(mode!=NO_OPTS || i!=which) { e.kind=D2K_EV_CLIENT_TCP;d2k_sched_event(s,&e); }
+            e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+            if(i==0) {
+                memcpy(e.low_ip,t->trigger_flow.a_ip,16);memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+                e.high_port=443;
+            }
+        }
+        if(mode==EVICTED) {
+            for(int i=0;i<80;i++) {
+                e.low_port=49000+i;
+                e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+            }
+        }
+        s->now_ms+=(mode==EXPIRED || mode==STALE_LAST)?600001:2000;
+        if(mode==REUSED || mode==NEW_FLOW || mode==REUSED_LAST) {
+            d2k_ev fresh=e;fresh.low_port=48001+which;
+            fresh.kind=mode==REUSED?D2K_EV_HELLO:D2K_EV_FLOW;
+            strcpy(fresh.name,t->name);d2k_sched_event(s,&fresh);
+        }
+        s->meas_limit=0;
+        if(mode==QUEUED || mode==STALE_LAST || mode==REUSED_LAST) {
+            t->shape_armed=0;
+            (void)launch_or_queue(s,t);
+            if(mode==QUEUED)s->now_ms+=600001; /* A queued measurement keeps its own copy. */
+        } else {
+            t->state=T_SHAPE_WAIT;t->shape_request_pending=1;
+            e.low_port=e.high_port=0;memset(e.low_ip,0,16);memset(e.high_ip,0,16);
+            e.kind=D2K_EV_CLIENT_TCP;d2k_sched_event(s,&e);
+            e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+        }
+        CHECK(t->state==T_QUEUED && !t->shape_request_pending);
+        CHECK(!fill_hellos(s,t));
+        int match=mode<OTHER_CLIENT;
+        if(!!t->trig_own!=match)fprintf(stderr,"parallel forms case=%d owned=%d\n",mode,t->trig_own);
+        CHECK(!!t->trig_own==match);
+        if(match) {
+            CHECK(t->trig_snapped && t->trig_len==wanted_len && !memcmp(t->trig,wanted,wanted_len));
+            if(mode==NO_OPTS)CHECK(!t->client_opts_known && !t->client_opts_len);
+            else CHECK(t->client_opts_known && t->client_opts_len==(size_t)which+1 &&
+                       !memcmp(t->client_opts,"\1\1\1",which+1));
+        }
+        t->state=T_PLANNING;t->researched=1;t->rx_volume_only=0;t->ech_grease=!plain;
+        t->n_plans=1;t->vol.rx_cut=t->vol.rx_silent_after_handshake=1;t->flow_cut_kb=22;
+        strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
+        CHECK(rx_client_after_cut(s,t,s->now_ms)==match);
+        CHECK(t->rx_client_goal==(match?45056u:0u));
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+static void ordinary_client_form(void) {
+    d2k_sched_vol_fn saved=d2k_sched_vol_hook;
+    d2k_sched_vol_hook=actual_rx_get;
+    for (int mode=0;mode<4;mode++) {
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        task *t=fixture(s);
+        hello_peer peer={.listener=socket(AF_INET,SOCK_STREAM,0)};
+        struct sockaddr_in addr={0};socklen_t alen=sizeof addr;
+        addr.sin_family=AF_INET;CHECK(inet_pton(AF_INET,"127.0.0.1",&addr.sin_addr)==1);
+        CHECK(peer.listener>=0 && !bind(peer.listener,(struct sockaddr *)&addr,alen) &&
+              !listen(peer.listener,1) && !getsockname(peer.listener,(struct sockaddr *)&addr,&alen));
+        t->port=ntohs(addr.sin_port);
+        t->trigger_flow=(d2k_flowkey){.a_port=48001,.b_port=t->port,.family=4,.transport=6};
+        inet_pton(AF_INET,"192.0.2.25",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        s->tcp_shape_flow[0]=t->trigger_flow;
+        if(mode==2)s->tcp_shape_flow[0].a_port++;
+        strcpy(s->tcp_shape_name[0],t->name);
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,mode==3?"another.example":t->name,
+                s->tcp_shape[0],sizeof s->tcp_shape[0],&s->tcp_shape_len[0]));
+        CHECK(!fill_hellos(s,t));
+        pthread_t th;
+        CHECK(!pthread_create(&th,NULL,read_probe_hello,&peer));
+        uint16_t reserved=0;
+        if(mode==1) {
+            worker_volume(s,t,(d2k_hello){t->trig,t->trig_len,NULL,0,0,t->trig_snapped});
+        } else {
+            worker_arg *a=calloc(1,sizeof *a);a->s=s;a->t=t;
+            CHECK(!d2k_props_bind_family(4,&a->use_fd,&reserved));
+            t->job=JOB_VERIFY;t->vol.rx_cut=1;
+            memcpy(a->trig,t->trig,t->trig_len);a->trig_len=t->trig_len;
+            a->trig_snapped=t->trig_snapped;
+            worker_run(a);free(a);
+            d2k_verify_close(&t->ver);
+        }
+        pthread_join(th,NULL);close(peer.listener);
+        uint8_t list[128];size_t n=0,so=0,sl=0;
+        CHECK(peer.n && (!reserved || peer.source==reserved));
+        CHECK(!d2k_hello_sni(peer.bytes,peer.n,&so,&sl) && sl==strlen(t->name) &&
+              !memcmp(peer.bytes+so,t->name,sl));
+        CHECK(d2k_hello_alpn(peer.bytes,peer.n,list,sizeof list,&n)==1);
+        if(mode<2) {
+            CHECK(peer.n==t->trig_len && n==12 && !memcmp(list,"\2h2\10http/1.1",12));
+            CHECK(peer.n>43 && memcmp(peer.bytes+11,t->trig+11,32));
+        } else CHECK(n==9 && !memcmp(list,"\10http/1.1",9));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_vol_hook=saved;
 }
 
 static void synthesis_worker_measures_identity(void) {
@@ -1852,7 +2138,8 @@ static void plan_news_scope(void) {
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE, CASES };
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE,
+           RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -1889,7 +2176,7 @@ static void short_cdn_reply(void) {
         inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
         /* #78: the second saved plan received a complete, non-challenge
            403 after the client's FIN retry at 23 KiB. */
-        if(mode==XBOX_403 || mode==CDN_MOVE) {
+        if(mode>=XBOX_403) {
             t->trigger_code=D2K_SUSPECT_FIN_RETRY;
             t->trigger_shape=D2K_SHAPE_MODERN;
             t->vol.rx_at_kb=t->flow_cut_kb=23;
@@ -1897,6 +2184,14 @@ static void short_cdn_reply(void) {
             t->vol.rx_short_bytes=t->ver.body_bytes=111;
             t->n_plans=7;t->next_plan=t->n_known=2;
             strcpy(t->plans[1],t->plans[0]);
+            if(mode>=RX_UNFIT) {
+                t->next_plan=1;
+                t->n_known=mode==RX_UNFIT ? 3 : 2;
+                strcpy(t->plans[2],t->plans[0]);
+                for(int i=0;i<2;i++)
+                    CHECK(!d2k_rx_volume_plan_client(i,D2K_SHAPE_MODERN,1492,"example.org",1,
+                                                     t->plans[i],sizeof t->plans[i]));
+            }
         }
         if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
         if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
@@ -1922,7 +2217,7 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode==XBOX_403 || mode==CDN_MOVE));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
@@ -1980,6 +2275,51 @@ static void short_cdn_reply(void) {
             memcpy(ev.trial_id,ack.trial_id,16);
             strcpy(ev.name,t->name);
             remember(s,&ev);
+            if(mode>=RX_UNFIT) {
+                d2k_ev refusal={.kind=D2K_EV_REFUSED,.code=D2K_REFUSE_FLOW_UNFIT,
+                    .family=4,.transport=6,.low_port=55111,.high_port=443};
+                memcpy(refusal.low_ip,ev.low_ip,16);
+                memcpy(refusal.high_ip,ev.high_ip,16);
+                memcpy(refusal.plan_id,ev.plan_id,16);
+                memcpy(refusal.trial_id,ev.trial_id,16);
+                for(int i=0;i<12;i++) {
+                    d2k_ev other=refusal;
+                    if(i==0)other.trial_id[0]^=1;
+                    if(i==1)other.plan_id[0]^=1;
+                    if(i==2)other.low_ip[3]++;
+                    if(i==3)other.high_ip[3]++;
+                    if(i==4)other.high_port++;
+                    if(i==5)other.transport=17;
+                    if(i==6)other.family=6;
+                    if(i==7)other.code=D2K_REFUSE_NOT_APPLIED;
+                    if(i==8)other.client_shape=D2K_SHAPE_LEGACY;
+                    if(i==9){other.execution_binding=ack.execution_binding;other.execution_binding.generation++;}
+                    if(i==10)t->rx_client_applied=1;
+                    if(i==11)s->now_ms=t->blind_until_ms;
+                    d2k_sched_event(s,&other);
+                    t->rx_client_applied=0;
+                    s->now_ms=900;
+                    CHECK(t->state==T_CLIENT_WAIT && t->rx_client_wait && t->next_plan==1);
+                }
+                d2k_sched_event(s,&refusal);
+                CHECK(!t->rx_client_wait && !cat.n_boxes && !s->confirms);
+                if(mode==RX_UNFIT) {
+                    CHECK(t->state==T_PLANNING && t->next_plan==2 && !t->probes);
+                    CHECK(!d2k_binding_known(&t->challenge_binding));
+                    s->mark=0; /* local socket only, no SO_MARK on macOS */
+                    d2k_sched_tick(s,901);
+                    CHECK(t->state==T_TRIAL_SETTLE && t->next_plan==3 && t->probes==1);
+                    d2k_sched_event(s,&refusal);
+                    CHECK(t->state==T_TRIAL_SETTLE && !t->unsent_code && !t->ver_unsent_seen);
+                    trial_retire(s,t);
+                    t->state=T_PLANNING;
+                    strcpy(t->plans[3],t->plans[2]);
+                    d2k_sched_tick(s,902);
+                    CHECK(t->state==T_FREE && !s->confirms && strstr(rows,"outcome=inconclusive"));
+                } else CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+                d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+                continue;
+            }
             ev.kind=D2K_EV_APPLIED;
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
@@ -2003,6 +2343,29 @@ static void short_cdn_reply(void) {
 
 /* #36: a verified TLS path can deliver an interactive challenge to the
    browser. The probe alone must never create a successful binding. */
+static void challenge_live(d2k_sched *s,const char *expected) {
+    char path[]="/tmp/d2k-challenge-XXXXXX";
+    int fd=mkstemp(path);
+    CHECK(fd>=0);
+    if(fd<0)return;
+    close(fd);
+    CHECK(!d2k_sched_write_live(s,path,""));
+    FILE *fp=fopen(path,"rb");
+    CHECK(fp!=NULL);
+    if(fp){
+        char line[4096];
+        int phase=0,candidate=0;
+        while(fgets(line,sizeof line,fp)){
+            if(strstr(line,"\"phase\": \"сайт запросил проверку Cloudflare\""))phase++;
+            if(expected && strstr(line,expected))candidate++;
+        }
+        CHECK(phase==(expected!=NULL));
+        CHECK(candidate==(expected!=NULL));
+        fclose(fp);
+    }
+    unlink(path);
+}
+
 static void challenge_client_trial(void) {
     for(int mode=0;mode<6;mode++) {
         int fd[2];
@@ -2026,6 +2389,7 @@ static void challenge_client_trial(void) {
         CHECK(!strstr(rows,"outcome=failed"));
         CHECK((t->state==T_CLIENT_WAIT)==(mode<2));
         if(t->state==T_CLIENT_WAIT) {
+            if(mode==1)challenge_live(s,"ждём установки временного плана");
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_NAME_BOUND,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
                 .shape=D2K_SHAPE_MODERN,.generation=8};
@@ -2057,8 +2421,12 @@ static void challenge_client_trial(void) {
             on_exchange(s,&ev);
             CHECK(s->confirms==1 && binding_for(s,"summary.example",6,4));
         } else if(t->state==T_CLIENT_WAIT) {
+            challenge_live(s,"откройте страницу в браузере, осталось 120 с");
+            (void)d2k_sched_tick(s,t->blind_until_ms-999);
+            challenge_live(s,"откройте страницу в браузере, осталось 1 с");
             (void)d2k_sched_tick(s,t->blind_until_ms+1);
             CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
+            challenge_live(s,NULL);
         }
         d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
     }
@@ -2080,6 +2448,816 @@ static void survey_resume_cases(void) {
         if(i<2)CHECK(!strcmp(t->arm_refuted[0],"case"));
     }
     d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* Queue fixtures supply only the later observation, with no counters
+   available at admission. Keep the test independent of the UDP fixtures. */
+static int queue_no_counters(const d2k_ct_tuple *tuple, d2k_ct_info *info) {
+    (void)tuple;
+    (void)info;
+    return 1;
+}
+
+/* #86. A second client of the same CDN can stall while the first search
+   is queued. Only a repeat on the original connection can refine its size. */
+static void queued_late_observation(void) {
+    enum { SAME, CLIENT, ENDPOINT, PORT, GENERATION, EPOCH, REUSED, NO_WATCH, OLD_TOKEN,
+           FIN_DATA, FIN_REUSED };
+    for(int mode=SAME;mode<=FIN_REUSED;mode++) {
+        const int fin=mode==FIN_DATA || mode==FIN_REUSED;
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        rows[0]=0; d2k_sched_set_say(s,collect,NULL);
+        d2k_ev e={.kind=D2K_EV_SUSPECT,.transport=6,.family=4,
+            .code=D2K_SUSPECT_RST_AFTER_APP,.low_port=443,.high_port=46232,
+            .client_side=D2K_CLIENT_SIDE_HIGH,.planned=D2K_LINK_PLANNED_NO,
+            .flow_incarnation=7};
+        e.flow_epoch[0]=3;
+        inet_pton(AF_INET,"192.0.2.22",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        s->now_ms=31000; s->clock_seen=1;
+        s->measure_start_seen=1; s->last_measure_start_ms=s->now_ms;
+        d2k_sched_set_ct_query(s,queue_no_counters);
+        e.kind=D2K_EV_HELLO;
+        if(mode!=NO_WATCH)flowwatch_add(s,&e,"summary.example",0);
+        e.kind=D2K_EV_SUSPECT;
+        if(fin)e.code=D2K_SUSPECT_FIN_RETRY;
+        (void)on_suspect_as(s,&e,"summary.example",0);
+        task *t=task_of(s,"summary.example",6,4);
+        CHECK(t && t->state==T_QUEUED && !t->flow_cut_kb);
+        if(fin && t)t->flow_cut_kb=27;
+        if(mode==CLIENT)e.high_ip[3]++;
+        if(mode==ENDPOINT)e.low_ip[3]++;
+        if(mode==PORT)e.high_port++;
+        if(mode==GENERATION)e.flow_incarnation++;
+        if(mode==EPOCH)e.flow_epoch[0]++;
+        e.kind=D2K_EV_HELLO;
+        if(mode!=SAME && mode!=OLD_TOKEN && mode!=FIN_DATA)flowwatch_add(s,&e,"summary.example",0);
+        flow_watch *w=&s->flowwatch[mode==CLIENT || mode==ENDPOINT || mode==PORT];
+        CHECK(w->used && w->flow_incarnation==e.flow_incarnation);
+        w->obs_asked_ms=30000; w->obs_token[0]=5;
+        w->sil_ms=5000; w->sil_steps=4; w->had_reply=1;
+        w->reply_bytes=24577; w->orig_bytes=3417; w->reply_pkts=29; w->orig_pkts=16;
+        e.kind=D2K_EV_LATE_OBS; e.code=D2K_LATEOBS_REPEAT_SILENT;
+        e.trial_id[0]=mode==OLD_TOKEN?4:5; e.num=1;
+        rows[0]=0;
+        on_late_obs(s,&e);
+        CHECK(t && t->state==T_QUEUED &&
+              t->flow_cut_kb==(mode==SAME || mode==FIN_DATA?24:fin?27:0));
+        CHECK(t && t->flow_data_retry==(mode==SAME || mode==FIN_DATA));
+        CHECK(!s->pending_flow_cut_kb && s->report_sequence==1);
+        if(mode==OLD_TOKEN) CHECK(!rows[0]);
+        else CHECK(strstr(rows,"ct_rx=24577/29") && strstr(rows,"ct_tx=3417/16"));
+        if(fin && t) {
+            /* Retain the admitting FIN, distinguish the later data retry. */
+            CHECK(t->trigger_code==D2K_SUSPECT_FIN_RETRY);
+            t->state=T_ASKING;
+            t->vol.rx_unmeasured=1; t->vol.rx_alert=10; t->vol.rx_alert_tls=0x0304;
+            CHECK(worker_volume_cut(s,t)==(mode==FIN_DATA));
+            CHECK(t->vol.rx_from_client==(mode==FIN_DATA));
+            search_report(s,t,32000,"inconclusive","none","fixture");
+            CHECK(strstr(rows,mode==FIN_DATA?"data_retry=1":"data_retry=0") != NULL);
+        }
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+}
+
+/* Nintendo, 25.12. A repeated FIN and a rejected GET belong to different
+   connections. Preserve independent evidence and actual data retries. */
+static void fin_and_probe_alert(void) {
+    enum { FIN_ALERT, FIN_BODY, FIN_TX, DATA_ALERT, FIN_SHORT, PARTIAL_CHALLENGE, DIRECT_OK };
+    for (int mode=FIN_ALERT; mode<=DIRECT_OK; mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        rows[0]=0; d2k_sched_set_say(s,collect,NULL);
+        t->state=T_ASKING; t->rx_volume_only=1;
+        t->trigger_code=mode==DATA_ALERT ? D2K_SUSPECT_LATE_SILENCE : D2K_SUSPECT_FIN_RETRY;
+        t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->flow_cut_kb=d2k_flow_cut_kb(28741,4491,2,1,1);
+        if (mode==FIN_BODY) {
+            t->vol.rx_cut=1; t->vol.rx_at_kb=16;
+        } else if (mode==FIN_SHORT) {
+            t->vol.rx_short=1; t->vol.rx_short_status=403; t->vol.rx_short_bytes=111;
+        } else if (mode==PARTIAL_CHALLENGE) {
+            t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+            t->vol.rx_unmeasured=t->vol.rx_challenge=1;
+            strcpy(t->vol.rx_reason,"control HTTP 403 challenge 3251/5164 complete=0");
+        } else if (mode==DIRECT_OK) {
+            t->vol.rx_direct_complete=1;
+        } else {
+            t->vol.rx_unmeasured=1; t->vol.rx_alert=10; t->vol.rx_alert_tls=0x0304;
+            if (mode==FIN_TX) {t->vol.verdict=D2K_VOL_CUT; t->vol.at_kb=19;}
+        }
+        int done=worker_volume_cut(s,t);
+        if (mode==FIN_ALERT || mode==DIRECT_OK || mode==PARTIAL_CHALLENGE) {
+            CHECK(!done && !t->vol.rx_cut && !t->vol.rx_from_client && t->rx_volume_only);
+            if (!done && mode!=DIRECT_OK) {
+                t->res.verdict=D2K_V_INCONCLUSIVE; t->res_ready=1;
+                (void)d2k_sched_tick(s,1000);
+                CHECK(t->state==T_RESTING && !t->n_plans && !cat.n_boxes);
+                CHECK(strstr(rows,"outcome=inconclusive") && strstr(rows,"flow_rx_kb=28"));
+                if (mode==FIN_ALERT) CHECK(strstr(rows,"FIN") && strstr(rows,"probe_alert=10"));
+                else CHECK(strstr(rows,"challenge") && strstr(rows,"3251/5164"));
+                d2k_ev data={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.low_port=51234,
+                             .high_port=443,.client_side=1,.code=D2K_SUSPECT_LATE_SILENCE,
+                             .planned=D2K_LINK_PLANNED_NO,.num=1};
+                strcpy(data.name,"summary.example");
+                inet_pton(AF_INET,"127.0.0.1",data.high_ip);
+                CHECK(!cooldown_blocks(s,t->name,6,4,D2K_SUSPECT_LATE_SILENCE,&data,NULL));
+                s->pending_flow_cut_kb=16;
+                captured_worker=NULL; capture_spawn=1;
+                (void)on_suspect_as(s,&data,data.name,0);
+                capture_spawn=0;
+                t=task_of(s,data.name,6,4);
+                CHECK(t && t->state!=T_RESTING && t->trigger_code==data.code && t->flow_cut_kb==16);
+                if(t && captured_worker)t->th_live=0;
+                captured_worker=NULL;
+            }
+        } else if (mode==FIN_BODY || mode==FIN_TX) {
+            CHECK(done && !t->vol.rx_from_client);
+        } else {
+            CHECK(done && t->vol.rx_cut && t->vol.rx_from_client && t->vol.rx_at_kb==28);
+        }
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+}
+
+static d2k_ct_info close_counters;
+static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    (void)tuple;
+    *info=close_counters;
+    return 0;
+}
+
+/* #86, field search 35. A reset was already being measured when two
+   other connections to the same name stalled. Only the one with the
+   observed retransmission owns the trial and the receive threshold. */
+static t16_history *tcp16_fixture(d2k_sched *s);
+
+enum priority_case {
+    PRIORITY_LATE, PRIORITY_EARLY, PRIORITY_COUNTERS, PRIORITY_GREASE, PRIORITY_VERIFY,
+    PRIORITY_ACK, PRIORITY_TOKEN, PRIORITY_PROGRESS, PRIORITY_CLOSED,
+    PRIORITY_RESET, PRIORITY_DROPPED, PRIORITY_STALE, PRIORITY_REUSED,
+    PRIORITY_APPLIED, PRIORITY_CLIENT, PRIORITY_ADDRESS, PRIORITY_CONTRACT,
+    PRIORITY_SMALL, PRIORITY_OUTSIDE, PRIORITY_TIMEOUT, PRIORITY_COMPLETE,
+    PRIORITY_NO_SNAPSHOT, PRIORITY_WRONG_SHAPE, PRIORITY_CHANGED_EPOCH, PRIORITY_CLEAR,
+    PRIORITY_LATE_PROGRESS, PRIORITY_LATE_ACK, PRIORITY_LATE_UNKNOWN,
+    PRIORITY_LATE_OUTSIDE, PRIORITY_LATE_DROP
+};
+static void client_retry_during_probe(enum priority_case mode) {
+    int fd[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+    d2k_catalog cat={0};
+    cat.net.searched=1;strcpy(cat.net.name,"white.example");
+    d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+    rows[0]=0;d2k_sched_set_say(s,collect,NULL);
+    t16_history *history=mode==PRIORITY_EARLY?tcp16_fixture(s):NULL;
+    s->clock_seen=1;s->flowwatch_ms=s->now_ms=31000;
+    d2k_sched_set_ct_query(s,client_at_close);
+    d2k_ev e={.transport=6,.family=4,.low_port=443,.client_side=D2K_CLIENT_SIDE_HIGH};
+    strcpy(e.name,"summary.example");
+    inet_pton(AF_INET,history?"93.184.216.22":"192.0.2.22",e.low_ip);
+    inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,e.name,e.shape,sizeof e.shape,&e.shape_len));
+    const uint16_t ports[]={62558,54124,61191};
+    if(mode==PRIORITY_GREASE)
+        CHECK(!retry_offer(e.name,144,e.shape,sizeof e.shape,&e.shape_len));
+    captured_worker=NULL;capture_spawn=1;
+    for(unsigned i=0;i<3;i++) {
+        e.high_port=ports[i];
+        if(mode==PRIORITY_CLIENT)e.high_ip[3]=i?4:3;
+        if(mode==PRIORITY_ADDRESS)e.low_ip[3]=i?23:22;
+        e.kind=D2K_EV_HELLO;d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;
+        e.shape[14]=(uint8_t)(40+i);
+        d2k_sched_event(s,&e);
+    }
+    close_counters=(d2k_ct_info){.reply_bytes=3556,.reply_pkts=6,.orig_bytes=4420,
+        .orig_pkts=12,.counters_known=1,.tcp_state_known=1,.tcp_state=D2K_CT_TCP_ESTABLISHED};
+    e.high_ip[3]=3;e.low_ip[3]=22;
+    e.high_port=ports[0];e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_RST_AFTER_APP;
+    e.planned=D2K_LINK_PLANNED_NO;
+    e.client_shape=mode==PRIORITY_GREASE?D2K_LINK_SHAPE_ECH_TCP:D2K_SHAPE_MODERN;
+    d2k_sched_event(s,&e);
+    task *old=task_of(s,e.name,6,4);
+    CHECK(old && captured_worker && old->state==T_ASKING && old->trig[14]==40);
+    if(!old)goto out;
+    if(mode==PRIORITY_GREASE) {
+        CHECK(old->ech_offer);
+        old->ech_offer=0;old->ech_grease=1; /* resolved for this name */
+    }
+    const uint64_t before=old->report_id;
+    if(mode==PRIORITY_CLIENT)e.high_ip[3]=4;
+    if(mode==PRIORITY_ADDRESS)e.low_ip[3]=23;
+    if(mode==PRIORITY_CONTRACT)old->measure_contract=1;
+    if(mode==PRIORITY_VERIFY) {
+        old->state=T_VERIFY;old->job=JOB_VERIFY;old->trial_installed=1;
+        old->probe_sport_be=htons(40341);old->trial_shape=D2K_SHAPE_MODERN;
+    }
+    task *winner=NULL;
+    for(unsigned i=1;i<=2;i++) {
+        e.high_port=ports[i];e.kind=D2K_EV_EXCHANGE;e.server_hello=1;e.seen_types=8;
+        e.flow_epoch[0]=2;e.flow_incarnation=7+i;e.num=3600;e.code=23;
+        if(mode==PRIORITY_LATE_UNKNOWN)e.planned=D2K_LINK_PLANNED_UNKNOWN;
+        d2k_sched_event(s,&e);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w && w->had_reply);
+        if(!w)goto out;
+        w->orig_bytes=4983;w->orig_pkts=34;w->reply_bytes=i==1?20103:20747;
+        w->reply_pkts=i==1?22:23;w->sil_steps=2;w->sil_ms=s->now_ms;
+        close_counters=(d2k_ct_info){.orig_bytes=w->orig_bytes,.orig_pkts=w->orig_pkts,
+            .reply_pkts=w->reply_pkts,.reply_bytes=w->reply_bytes,
+            .counters_known=1,.tcp_state_known=1,.tcp_state=D2K_CT_TCP_ESTABLISHED};
+        int counters=i==1 && (mode==PRIORITY_COUNTERS || mode>=PRIORITY_LATE_PROGRESS);
+        if(counters) {
+            /* No TCP_STALL. Conntrack counts every reply, including ACK.
+               Both ordinary silence samples are still required. */
+            if(mode==PRIORITY_LATE_OUTSIDE)close_counters.reply_pkts=29;
+            s->now_ms+=SCHED_FLOWWATCH_STEP_MS;
+            flowwatch_tick(s,s->now_ms);
+            CHECK(!old->stop && !w->sil_steps);
+            if(mode==PRIORITY_LATE_UNKNOWN || mode==PRIORITY_LATE_OUTSIDE) {
+                CHECK(!w->obs_asked_ms);
+                break;
+            }
+        } else if(mode==PRIORITY_LATE || i==2) {
+            s->now_ms+=10000;
+            late_observe_ask(s,w);
+        } else {
+            w->sil_steps=0;
+            s->now_ms+=4000;
+            e.flow_epoch[0]=0;e.flow_incarnation=0;
+            e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_TCP_STALL;e.num=25;
+            if(mode==PRIORITY_WRONG_SHAPE)e.client_shape=D2K_LINK_SHAPE_ECH_TCP;
+            if(mode==PRIORITY_OUTSIDE)e.num=29;
+            if(mode==PRIORITY_APPLIED)e.planned=D2K_LINK_PLANNED_YES;
+            if(mode==PRIORITY_SMALL)close_counters.reply_bytes=8000;
+            d2k_sched_event(s,&e);
+            CHECK(!old->stop && task_of(s,e.name,6,4)==old && !old->rx_client_wait);
+            if((mode>=PRIORITY_APPLIED && mode<=PRIORITY_OUTSIDE) || mode==PRIORITY_WRONG_SHAPE) {
+                CHECK(!w->obs_asked_ms);
+                break;
+            }
+        }
+        CHECK(w->obs_asked_ms);
+        if(!w->obs_asked_ms)break;
+        close_counters.orig_bytes+=600;close_counters.orig_pkts+=2;
+        s->now_ms+=4000;
+        e.kind=D2K_EV_LATE_OBS;e.code=D2K_LATEOBS_REPEAT_SILENT;e.num=1;
+        memcpy(e.trial_id,w->obs_token,16);
+        if(mode==PRIORITY_ACK || mode==PRIORITY_LATE_ACK)e.code=D2K_LATEOBS_NO_CLIENT_DATA;
+        if(mode==PRIORITY_TOKEN)e.trial_id[0]^=1;
+        if(mode==PRIORITY_PROGRESS)close_counters.reply_pkts++;
+        if(mode==PRIORITY_CLOSED)close_counters.tcp_state_known=0;
+        if(mode==PRIORITY_RESET)close_counters.orig_pkts=2;
+        if(mode==PRIORITY_DROPPED)s->dropped_seen++;
+        if(mode==PRIORITY_STALE)old->report_id++;
+        if(mode==PRIORITY_REUSED) {
+            d2k_ev fresh=e;fresh.kind=D2K_EV_HELLO;
+            flowwatch_add(s,&fresh,e.name,0);
+        }
+        if(mode==PRIORITY_TIMEOUT)s->now_ms+=SCHED_RX_BOUNDARY_MS;
+        if(mode==PRIORITY_COMPLETE) { old->res_ready=1;old->vol.rx_direct_complete=1; }
+        if(mode==PRIORITY_CLEAR) { old->res_ready=1;old->res.verdict=D2K_V_CLEAR; }
+        if(mode==PRIORITY_NO_SNAPSHOT)forget_tcp_origin(s,&e);
+        if(mode==PRIORITY_CHANGED_EPOCH) {
+            d2k_ev next=e;next.flow_epoch[0]=5;next.flow_incarnation=44;
+            flowwatch_identity(w,&next);
+        }
+        if(i==1)CHECK(task_of(s,e.name,6,4)==old && !old->stop);
+        d2k_sched_event(s,&e);
+        if(counters) {
+            CHECK(!w->obs_asked_ms && !old->stop);
+            s->now_ms=s->flowwatch_ms+SCHED_FLOWWATCH_STEP_MS;
+            flowwatch_tick(s,s->now_ms);
+            CHECK(!old->stop && w->sil_steps==1);
+            if(mode==PRIORITY_LATE_PROGRESS)close_counters.reply_pkts++;
+            if(mode==PRIORITY_LATE_DROP)s->dropped_seen++;
+            s->now_ms+=SCHED_FLOWWATCH_STEP_MS;
+            flowwatch_tick(s,s->now_ms);
+        }
+        task *t=task_of(s,e.name,6,4);
+        if(mode>PRIORITY_VERIFY) {
+            CHECK(t==old && !old->stop && !old->rx_client_wait && !s->confirms);
+            break;
+        }
+        CHECK(t && t->state==T_CLIENT_WAIT && t->rx_client_wait);
+        if(!t || !t->rx_client_wait)break;
+        CHECK(t->report_id!=before && t->flow_data_retry && t->rx_client_goal==38912);
+        if(history)CHECK(history->count==1 && history->rows[0].stall &&
+                         !history->rows[0].rx_cut && !history->rows[0].confirmed);
+        CHECK(t->trigger_flow.b_port==ports[1] && t->trig_own && t->trig[14]==41);
+        CHECK(t->vol.rx_cut_packets==(mode==PRIORITY_LATE || mode==PRIORITY_COUNTERS?0:25));
+        if(mode==PRIORITY_GREASE)CHECK(t->ech_grease && t->blind_shape==D2K_LINK_SHAPE_ECH_TCP);
+        CHECK(!t->rx_client_applied && !cat.n_boxes && !s->confirms);
+        if(i==1) {
+            winner=t;
+            CHECK(old->stop && !old->trial_installed && old->state==T_RX_DRAIN);
+            s->flowwatch_ms=s->now_ms;
+            d2k_sched_tick(s,s->now_ms+1);
+            CHECK(old->state==T_RX_DRAIN && task_of(s,e.name,6,4)==winner);
+            old->res_ready=1;old->res.verdict=D2K_V_CLEAR;old->th_live=0;
+            d2k_sched_tick(s,s->now_ms+1);
+            CHECK(old->state==T_FREE && task_of(s,e.name,6,4)==winner && winner->rx_client_wait);
+        } else CHECK(t==winner);
+        memset(e.trial_id,0,16);
+    }
+out:
+    if(old)old->th_live=0; /* captured thread has no pthread handle */
+    capture_spawn=0;captured_worker=NULL;
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+}
+
+/* #86. SUSPECT counts packets, including possible pure ACKs. Only an
+   observed data retry on the stalled connection may skip the root probe. */
+static void client_packet_boundary(void) {
+    enum { GOOD, LOW, RETRY_LATER, GREASE, KNOWN, CDN_MOVE, HIGH, ACK_ONLY, SERVER, WRONG_TOKEN,
+           OTHER_PORT, REUSED, RESUMED, CLOSED, DROPPED, NO_REPEAT, COUNTERS_RESET,
+           LATE_RESULT, REFUSED, NO_EVENT,
+           BELOW, ABOVE, SMALL, OLD_FLOW, FIN };
+    for(int mode=GOOD;mode<=FIN;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        cat.net.searched=1;strcpy(cat.net.name,"white.example");
+        d2k_cat_plan known={.proto="tls",.enabled=1,.successes=3,
+            .text="d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
+                  "wire detect-tcp-v1\nsplit payload_start +1\norder forward\n"};
+        d2k_cat_box box={.id="nearby",.plans=&known,.n_plans=1};
+        if(mode==KNOWN) {
+            box.fp.method=D2K_FP_METHOD;
+            box.fp.sig[0]=(d2k_cat_signal){.kind="rx-volume-wire",.volume=21,.packets=25,.seen=2};
+            box.fp.n_sig=1;cat.boxes=&box;cat.n_boxes=1;
+        }
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        rows[0]=0;d2k_sched_set_say(s,collect,NULL);
+        s->now_ms=31000;s->clock_seen=1;s->flowwatch_ms=s->now_ms;
+        d2k_sched_set_ct_query(s,client_at_close);
+        d2k_ev e={.kind=D2K_EV_HELLO,.transport=6,.family=4,
+            .low_port=443,.high_port=46232,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .planned=D2K_LINK_PLANNED_NO,.client_shape=D2K_SHAPE_MODERN,
+            .flow_incarnation=7,.flow_epoch={3}};
+        strcpy(e.name,"summary.example");
+        inet_pton(AF_INET,"192.0.2.22",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        flowwatch_add(s,&e,e.name,0);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w!=NULL);
+        if(mode==GREASE) {
+            e.client_shape=D2K_LINK_SHAPE_ECH_TCP;
+            CHECK(!retry_offer(e.name,144,e.shape,sizeof e.shape,&e.shape_len));
+        } else CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,e.name,e.shape,sizeof e.shape,&e.shape_len));
+        e.kind=D2K_EV_SHAPE;d2k_sched_event(s,&e);
+        close_counters=(d2k_ct_info){.reply_bytes=mode==SMALL?8192:22333,.reply_pkts=24,
+            .orig_bytes=3147,.orig_pkts=15,.counters_known=1,
+            .tcp_state_known=1,.tcp_state=D2K_CT_TCP_ESTABLISHED};
+        e.kind=D2K_EV_SUSPECT;
+        e.code=mode==FIN?D2K_SUSPECT_FIN_RETRY:D2K_SUSPECT_TCP_STALL;
+        e.num=mode==LOW?22:mode==HIGH?28:mode==BELOW?21:mode==ABOVE?29:25;
+        if(mode==OLD_FLOW)e.flow_incarnation++;
+        captured_worker=NULL;capture_spawn=1;
+        (void)on_suspect_as(s,&e,e.name,0);
+        task *t=task_of(s,e.name,6,4);
+        CHECK(t && t->trig_own && t->trig_snapped && !t->rx_client_wait);
+        if(mode==GREASE && t) {
+            CHECK(t->ech_offer && captured_worker && w && !w->obs_asked_ms);
+            if(t->ech_offer && captured_worker) {
+                t->th_live=0;
+                progress_sink saved=g_progress_sink;
+                d2k_sched_ech_resolve_hook=summary_resolve;
+                worker_run(captured_worker);
+                d2k_sched_ech_resolve_hook=d2k_ech_resolve;
+                g_progress_sink=saved;
+                captured_worker=NULL;
+                CHECK(t->ech_grease && t->ech_regrade);
+                d2k_sched_tick(s,31001);
+            }
+        }
+        if(w && t && mode<=NO_EVENT) {
+            CHECK(w->obs_asked_ms && !captured_worker);
+            if(w->obs_asked_ms && !captured_worker) {
+                memcpy(e.trial_id,w->obs_token,sizeof e.trial_id);
+                e.kind=D2K_EV_LATE_OBS;e.code=D2K_LATEOBS_REPEAT_SILENT;e.num=1;
+                if(mode==ACK_ONLY)e.code=D2K_LATEOBS_NO_CLIENT_DATA;
+                if(mode==SERVER)e.code=D2K_LATEOBS_SERVER_ANSWERED;
+                if(mode==WRONG_TOKEN)e.trial_id[0]^=1;
+                if(mode==OTHER_PORT)e.high_port++;
+                if(mode==RESUMED)close_counters.reply_pkts++;
+                if(mode==CLOSED)close_counters.tcp_state_known=0;
+                if(mode==DROPPED)s->dropped_seen++;
+                if(mode==NO_REPEAT)e.num=0;
+                if(mode==REFUSED) { e.kind=D2K_EV_ACK;e.code=D2K_CMD_LATE_OBSERVE;e.num=0; }
+                if(mode==REUSED) {
+                    d2k_ev fresh=e;fresh.kind=D2K_EV_HELLO;
+                    flowwatch_add(s,&fresh,e.name,0);
+                }
+                close_counters.orig_pkts+=2;close_counters.orig_bytes+=140;
+                if(mode==COUNTERS_RESET)close_counters.orig_bytes=120;
+                if(mode==LATE_RESULT)s->now_ms+=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
+                if(mode==RETRY_LATER)d2k_sched_tick(s,36200);
+                if(mode!=NO_EVENT)d2k_sched_event(s,&e);
+                d2k_sched_tick(s,s->now_ms+100);
+                if(mode<=HIGH) {
+                    CHECK(t->rx_client_wait && t->rx_client_goal==43008 && t->flow_data_retry);
+                    CHECK(!captured_worker && !t->probes && !t->vol.rx_silent_after_handshake);
+                    CHECK(t->n_plans && t->next_plan==1 && t->state==T_CLIENT_WAIT);
+                    CHECK(!t->rx_client_applied && !s->confirms && cat.n_boxes==(mode==KNOWN));
+                    if(mode==KNOWN)CHECK(t->n_known==1 && t->n_plans>1 && !strcmp(t->plans[0],known.text));
+                    if(mode==GREASE)CHECK(t->blind_shape==D2K_LINK_SHAPE_ECH_TCP);
+                    if(mode==CDN_MOVE) {
+                        /* #78. A confirmed retransmission arms a trial without
+                           the root-403 cooldown. No packets use it before a
+                           new independently stalled flow to another CDN IP. */
+                        d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_RX_TRIAL,.num=256,
+                            .execution_binding={.kind=D2K_BIND_NAME,.family=4,.shape=t->trigger_shape,
+                                                .generation=78,.temporary=1,.epoch={1}}};
+                        memcpy(ack.trial_id,t->challenge_token,16);
+                        d2k_sched_event(s,&ack);
+                        CHECK(t->challenge_binding.generation==78 && !cooldown_find(s,e.name,6,4));
+                        s->now_ms+=18000; /* #78. The second connection was not an immediate burst. */
+                        d2k_ev move=e;
+                        memset(move.trial_id,0,sizeof move.trial_id);
+                        move.low_ip[3]=80;move.high_port++;move.flow_incarnation++;
+                        move.kind=D2K_EV_HELLO;move.code=0;move.num=0;
+                        flowwatch_add(s,&move,move.name,0);
+                        move.kind=D2K_EV_SHAPE;d2k_sched_event(s,&move);
+                        flow_watch *other=flowwatch_find_ev(s,&move,NULL);
+                        CHECK(other && other!=w);
+                        move.kind=D2K_EV_SUSPECT;move.code=D2K_SUSPECT_TCP_STALL;move.num=25;
+                        close_counters.reply_bytes=3000;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        close_counters.reply_bytes=24000;
+                        close_counters.tcp_state_known=0;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        close_counters.tcp_state_known=1;
+                        move.flow_incarnation++;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        move.flow_incarnation--;
+                        on_suspect_as(s,&move,move.name,0);
+                        t=task_of(s,move.name,6,4);
+                        CHECK(t && !t->rx_client_wait && t->rx_endpoint_changed &&
+                              !strcmp(t->ip,"192.0.2.80") && t->state==T_RX_BOUNDARY &&
+                              t->boundary.reply_bytes==24000 && !t->rx_client_goal);
+                        CHECK(other && other->obs_asked_ms && !s->confirms &&
+                              strstr(rows,"outcome=inconclusive"));
+                    }
+                } else {
+                    if(!captured_worker)d2k_sched_tick(s,31001+SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS);
+                    CHECK(!t->rx_client_wait && !t->flow_data_retry && captured_worker);
+                }
+            }
+        } else CHECK(w && !w->obs_asked_ms && captured_worker);
+        if(t && captured_worker)t->th_live=0;
+        captured_worker=NULL;capture_spawn=0;
+        if(mode==KNOWN) {cat.boxes=NULL;cat.n_boxes=0;}
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* curl + HTTP/2: four small packets at teardown invalidate silence at
+   admission. They must not turn the preceding sample into a verdict. */
+static void client_close_sample(void) {
+    enum { CLOSE, RESUMED, ONE_STEP, RESET_COUNTER, NO_REPLY, NEW_FLOW };
+    for(int mode=CLOSE;mode<=NEW_FLOW;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        rows[0]=0;d2k_sched_set_say(s,collect,NULL);
+        d2k_ev e={.kind=D2K_EV_HELLO,.transport=6,.family=4,
+            .code=D2K_SUSPECT_RST_AFTER_APP,.low_port=443,.high_port=46232,
+            .client_side=D2K_CLIENT_SIDE_HIGH,.planned=D2K_LINK_PLANNED_NO,
+            .client_shape=D2K_SHAPE_MODERN,.flow_incarnation=7,.flow_epoch={3}};
+        inet_pton(AF_INET,"192.0.2.22",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        s->now_ms=31000;s->clock_seen=1;
+        s->measure_start_seen=1;s->last_measure_start_ms=s->now_ms;
+        d2k_sched_set_ct_query(s,client_at_close);
+        flowwatch_add(s,&e,"summary.example",0);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w!=NULL);
+        if(!w)return;
+        w->reply_bytes=22333;w->reply_pkts=26;w->orig_bytes=2774;w->orig_pkts=20;
+        w->had_reply=mode!=NO_REPLY;w->sil_steps=mode==ONE_STEP?1:2;
+        close_counters=(d2k_ct_info){.reply_bytes=22565,.reply_pkts=30,
+            .orig_bytes=3147,.orig_pkts=24,.counters_known=1};
+        if(mode==RESUMED)close_counters.reply_bytes+=4096;
+        if(mode==RESET_COUNTER)close_counters.orig_bytes=100;
+        if(mode==NEW_FLOW)e.flow_incarnation++;
+        e.kind=D2K_EV_SUSPECT;
+        (void)on_suspect_as(s,&e,"summary.example",0);
+        task *t=task_of(s,"summary.example",6,4);
+        CHECK(t && t->state==T_QUEUED && !t->flow_cut_kb);
+        if(!t)return;
+        t->state=T_PLANNING;t->researched=1;t->trig_own=t->trig_snapped=1;
+        t->n_plans=1;
+        strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
+        CHECK(!rx_client_after_cut(s,t,31001) && !t->next_plan);
+        t->vol.rx_cut=t->vol.rx_silent_after_handshake=1;
+        CHECK(rx_client_after_cut(s,t,31002)==(mode==CLOSE));
+        CHECK(!t->flow_cut_kb && !cat.n_boxes && !s->confirms);
+        if(mode==CLOSE)CHECK(t->rx_client_wait && t->rx_client_goal==45056);
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* #86 run4: a completed measurement, a real 22 KiB cut and no resource
+   that the verifier can fetch. The next connection belongs to the client. */
+static void client_after_cut(int repeat,int grease,uint8_t trigger) {
+    int fd[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+    d2k_sched_set_say(s,collect,NULL);
+    t16_history *history=!repeat?tcp16_fixture(s):NULL;
+    task *t=fixture(s);
+    if(history) { strcpy(t->ip,"93.184.216.21"); t->tcp16_generation=history->generation[0]; }
+    t->state=T_PLANNING;t->researched=1;t->started_ms=900;
+    t->trigger_planned=D2K_LINK_PLANNED_NO;
+    t->trigger_code=trigger;
+    t->trigger_shape=grease?D2K_LINK_SHAPE_ECH_TCP:D2K_SHAPE_MODERN;
+    t->trig_snapped=t->trig_own=1;
+    if(grease) {
+        t->ech_grease=1;
+        CHECK(!retry_offer(t->name,144,t->trig,sizeof t->trig,&t->trig_len));
+    } else CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+    t->trigger_flow=(d2k_flowkey){.family=4,.transport=6,.a_port=64690,.b_port=443};
+    inet_pton(AF_INET,"100.64.0.2",t->trigger_flow.a_ip);
+    inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+    t->n_plans=(repeat==1 || repeat==3)?2:1;
+    strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
+    strcpy(t->plans[1],t->plans[0]);
+    strstr(t->plans[1],"+1")[1]='2';
+    t->vol.rx_cut=t->vol.rx_wire_basis=t->vol.rx_silent_after_handshake=1;
+    t->flow_cut_kb=D2K_VOL_MIN_KB-1;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->flow_cut_kb=22;
+    t->trig_own=0;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->trig_own=1;t->trigger_planned=D2K_LINK_PLANNED_YES;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->trigger_planned=D2K_LINK_PLANNED_NO;t->vol.rx_direct_complete=1;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->vol.rx_direct_complete=0;t->vol.rx_challenge=1;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->vol.rx_challenge=0;t->vol.rx_alert=40;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->vol.rx_alert=0;t->vol.rx_silent_after_handshake=0;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->vol.rx_silent_after_handshake=1;t->ech_offer=1;
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->ech_offer=0;strcpy(t->measure_path,"/known.jpg");
+    CHECK(!rx_client_after_cut(s,t,900));
+    t->measure_path[0]=0;
+    CHECK(!t->next_plan && !t->rx_client_wait && t->state==T_PLANNING);
+    d2k_sched_tick(s,901);
+    CHECK(t->state==T_CLIENT_WAIT && t->rx_client_wait && !t->probes && t->next_plan==1);
+    CHECK(t->rx_client_goal==45056 && t->blind_shape==t->trigger_shape);
+    CHECK(!t->trial_installed && !cat.n_boxes && !s->confirms);
+    d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_RX_TRIAL,.num=256,
+        .execution_binding={.kind=D2K_BIND_NAME,.family=4,.shape=t->trigger_shape,
+                            .generation=86,.temporary=1,.epoch={1}}};
+    memcpy(ack.trial_id,t->challenge_token,16);
+    d2k_sched_event(s,&ack);
+    d2k_ev e={.kind=D2K_EV_EXCHANGE,.family=4,.transport=6,.low_port=55111,.high_port=443,
+              .planned=D2K_LINK_PLANNED_YES,.seen_types=8,.server_hello=1,.execution_id=9,
+              .execution_binding=ack.execution_binding,.flow_epoch={2},.flow_incarnation=17,
+              .code=D2K_TCP_RX_PROGRESS,.num=52000};
+    memcpy(e.low_ip,t->trigger_flow.a_ip,16);
+    memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+    memcpy(e.plan_id,t->blind_plan_id,strlen(t->blind_plan_id));
+    memcpy(e.trial_id,ack.trial_id,16);
+    strcpy(e.name,t->name);
+    d2k_sched_set_ct_query(s,queue_no_counters);
+    e.client_side=D2K_CLIENT_SIDE_LOW;
+    e.kind=D2K_EV_HELLO;
+    remember(s,&e);
+    e.kind=D2K_EV_EXCHANGE;
+    d2k_sched_event(s,&e);
+    CHECK(t->state==T_CLIENT_WAIT && !t->rx_client_applied);
+    e.kind=D2K_EV_APPLIED;
+    d2k_sched_event(s,&e);
+    CHECK(t->state==T_CLIENT_WAIT && t->rx_client_applied);
+    if(repeat) {
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w!=NULL);
+        if(w) {
+            w->reply_bytes=22*1024;w->orig_bytes=3000;w->had_reply=1;w->sil_steps=1;
+            e.kind=D2K_EV_SUSPECT;e.code=trigger;e.num=0;
+            d2k_sched_event(s,&e);
+            CHECK(t->state==T_CLIENT_WAIT && t->next_plan==1);
+            w->sil_steps=3;
+            e.execution_id++;
+            d2k_sched_event(s,&e);
+            CHECK(t->state==T_CLIENT_WAIT && t->next_plan==1);
+            e.execution_id--;
+            if(repeat==3) {
+                /* curl HTTP/2: the final scheduler sample fell between a
+                   52-byte peer packet and the RST. Capture both orderings
+                   without weakening the ordinary detector's silence test. */
+                d2k_sched_set_ct_query(s,client_at_close);
+                flow_watch before=*w;
+                for(int pass=0;pass<4;pass++) {
+                    *w=before;
+                    w->samples=3;w->state=FW_IDLE;w->sil_steps=2;w->sampled_ms=1000;
+                    w->reply_bytes=22823;w->reply_pkts=35;w->orig_bytes=10214;w->orig_pkts=30;
+                    close_counters=(d2k_ct_info){.counters_known=1,.reply_bytes=22875,
+                        .reply_pkts=36,.orig_bytes=10266,.orig_pkts=31};
+                    if(pass==0)close_counters.reply_bytes+=4096;
+                    s->flowwatch_ms=1000;
+                    flowwatch_tick(s,7000);
+                    CHECK(w->sil_steps==0);
+                    if(pass==1)flowwatch_tick(s,13000);
+                    close_counters.reply_bytes+=pass==2?4096:180;
+                    close_counters.reply_pkts+=3;
+                    close_counters.orig_bytes=10587;close_counters.orig_pkts=36;
+                    if(pass!=3) {
+                        d2k_sched_event(s,&e);
+                        CHECK(t->state==T_CLIENT_WAIT && t->next_plan==1);
+                    }
+                }
+                s->now_ms=7001;
+            }
+            d2k_sched_event(s,&e);
+            if(repeat!=2) {
+                d2k_sched_tick(s,repeat==3?7002:904);
+                CHECK(t->state==T_CLIENT_WAIT && t->rx_client_wait && !t->rx_client_applied &&
+                      !t->probes && t->next_plan==2 && memcmp(e.trial_id,t->challenge_token,16));
+                e.kind=D2K_EV_EXCHANGE;e.code=D2K_TCP_RX_PROGRESS;e.num=90000;
+                d2k_sched_event(s,&e);
+                CHECK(!t->rx_client_bytes);
+            } else CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+            CHECK(!s->confirms && !cat.n_boxes);
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+        return;
+    }
+    e.kind=D2K_EV_EXCHANGE;
+    for(int i=0;i<15;i++) {
+        d2k_ev other=e;
+        if(i==0)other.code=23;
+        if(i==1)other.num=4096;
+        if(i==2)other.num=22*1024;
+        if(i==3)other.trial_id[0]^=1;
+        if(i==4)other.plan_id[0]^=1;
+        if(i==5)other.execution_id++;
+        if(i==6)other.execution_binding.generation++;
+        if(i==7)other.low_port++;
+        if(i==8)other.high_ip[3]++;
+        if(i==9)other.server_hello=0;
+        if(i==10)other.planned=D2K_LINK_PLANNED_NO;
+        if(i==11)other.flow_incarnation=0;
+        if(i==12)other.seen_types=0;
+        if(i==13)s->now_ms=t->blind_until_ms;
+        if(i==14)s->dropped_seen++;
+        d2k_sched_event(s,&other);
+        if(i==14)s->dropped_seen--;
+        s->now_ms=902;
+        CHECK(t->state==T_CLIENT_WAIT && !t->rx_client_bytes && !cat.n_boxes && !s->confirms);
+    }
+    d2k_sched_event(s,&e);
+    CHECK(t->rx_client_bytes==52000 && !strstr(rows,"outcome=client-progress"));
+    CHECK(history && !history->count);
+    ack.code=D2K_CMD_KEEP_RX_TRIAL;
+    ack.trial_id[0]^=1;
+    d2k_sched_event(s,&ack);
+    CHECK(t->state==T_CLIENT_WAIT);
+    ack.trial_id[0]^=1;
+    d2k_sched_event(s,&ack);
+    CHECK(strstr(rows,"outcome=client-progress") && !s->confirms && !cat.n_boxes);
+    CHECK(history && history->count==(grease?0u:1u));
+    if(history && !grease)CHECK(!history->rows[0].direct && !history->rows[0].confirmed &&
+        !history->rows[0].rx_pass && t16_fresh(&history->rows[0],wall_s(s,s->now_ms)));
+    /* curl HTTP/2 closes with RST after the whole response. A second
+       connection under the retained lease should not start a new search. */
+    s->measure_start_seen=1;s->last_measure_start_ms=s->now_ms;
+    uint64_t reports=s->report_sequence;
+    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_RST_AFTER_APP;e.num=0;
+    d2k_sched_event(s,&e);
+    CHECK(s->report_sequence==reports && !task_of(s,e.name,6,4));
+    e.low_port++;e.execution_id++;e.flow_incarnation++;
+    e.kind=D2K_EV_HELLO;
+    remember(s,&e);
+    e.kind=D2K_EV_SUSPECT;
+    close_counters=(d2k_ct_info){.reply_bytes=561234,.reply_pkts=470,
+        .orig_bytes=21587,.orig_pkts=390,.counters_known=1};
+    d2k_sched_set_ct_query(s,client_at_close);
+    d2k_sched_event(s,&e);
+    CHECK(s->report_sequence==reports && !task_of(s,e.name,6,4));
+    e.trial_id[0]^=1;
+    d2k_sched_event(s,&e);
+    CHECK(s->report_sequence>reports);
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+}
+
+/* #86. The browser received data. Both independent requests to '/' stalled
+   before HEADERS. A later TLS failure cannot make that a test of the file. */
+static void missing_https_resource(void) {
+    enum { SHORT_RST=7, OTHER_FLOW, PLANNED, LAST };
+    for(int i=0;i<LAST;i++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        d2k_sched_set_say(s,collect,NULL);
+        t->state=T_VERIFY;t->trial_installed=t->researched=t->res_ready=1;
+        t->n_plans=t->next_plan=1;t->started_ms=900;
+        strcpy(t->plans[0],"tcp split pos=1");
+        t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;t->flow_cut_kb=i==1?0:22;
+        t->vol.rx_cut=t->vol.rx_wire_basis=t->vol.rx_silent_after_handshake=1;
+        if(i>=SHORT_RST) {
+            /* #566: the first RST followed only 1591 bytes. We have the
+               client's TLS shape, but no measured transfer threshold. */
+            t->flow_cut_kb=0;
+            t->trigger_planned=i==PLANNED?D2K_LINK_PLANNED_YES:D2K_LINK_PLANNED_NO;
+            t->trig_own=i!=OTHER_FLOW;t->trig_snapped=1;
+            t->trigger_shape=D2K_LINK_SHAPE_ECH_TCP;t->ech_grease=1;
+            CHECK(!retry_offer(t->name,144,t->trig,sizeof t->trig,&t->trig_len));
+        }
+        if(i==2)strcpy(t->measure_path,"/board.png");
+        t->ver.level=D2K_VER_HANDSHAKE;t->ver.local_port=41922;
+        t->ver.name_ok=1;t->ver.http_request_sent=i!=3;t->ver.header_eof=i==4;
+        t->ver.negotiated_tls=0x0304;t->ver.http_version=2;
+        t->ver.rx_tls_wire_bytes=559;t->ver.rx_tls_alert=i==5?10:0;
+        t->ver.local_ip4[0]=127;t->ver.local_ip4[3]=2;
+        t->trial_ack_id[0]=1;t->ver_plan_id[0]=2;
+        d2k_ev e={.kind=D2K_EV_APPLIED,.transport=6,.family=4,.low_port=41922,.high_port=443};
+        inet_pton(AF_INET,t->ip,e.high_ip);memcpy(e.low_ip,t->ver.local_ip4,4);
+        e.plan_id[0]=2;e.trial_id[0]=1;
+        if(i!=6)d2k_sched_event(s,&e);
+        (void)d2k_sched_tick(s,1000);
+        if(t->state==T_PLANNING) {
+            memset(&t->ver,0,sizeof t->ver);t->ver.fd=-1;t->ver.level=D2K_VER_TRANSPORT;
+            (void)d2k_sched_tick(s,1100);
+        }
+        CHECK((strstr(rows,"GET / не проверил передачу")!=NULL)==(i==0 || i==SHORT_RST));
+        if(!i || i==SHORT_RST) {
+            CHECK(t->state==T_RESTING && !t->trial_installed && !cat.n_boxes);
+            CHECK(strstr(rows,"outcome=inconclusive") && !strstr(rows,"outcome=failed"));
+            target_cooldown *c=cooldown_find(s,t->name,6,4);
+            CHECK(c && c->exhausted && c->late_rst_only);
+            d2k_ev late={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.high_port=443,.low_port=50009,
+                .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_MODERN,
+                .planned=D2K_LINK_PLANNED_NO,.code=D2K_SUSPECT_LATE_SILENCE};
+            strcpy(late.name,t->name);
+            inet_pton(AF_INET,t->ip,late.high_ip);
+            inet_pton(AF_INET,"192.0.2.33",late.low_ip);
+            uint64_t first=t->report_id;
+            s->now_ms+=1000;
+            capture_spawn=1;captured_worker=NULL;
+            on_suspect_as(s,&late,late.name,0);
+            CHECK(t->state==T_RESTING && t->report_id==first && !captured_worker);
+            late.num=1;
+            s->pending_flow_cut_kb=D2K_VOL_MIN_KB-1;
+            on_suspect_as(s,&late,late.name,0);
+            CHECK(t->state==T_RESTING && t->report_id==first && !captured_worker);
+            s->pending_flow_cut_kb=23;
+            on_suspect_as(s,&late,late.name,0);
+            task *next=task_of(s,late.name,6,4);
+            CHECK(next && next->report_id!=first && next->flow_data_retry &&
+                  next->flow_cut_kb==23 && !next->rx_client_wait && !s->confirms);
+            if(next && captured_worker)next->th_live=0;
+            capture_spawn=0;captured_worker=NULL;
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+/* #86 cold start: empty catalog, no contract, no remembered resource and no
+   HTML hint. The instrument cannot read the HTTPS request path and the host
+   root may stay silent; it must not invent a path from the SNI or address.
+   The independent probe then asks '/', and the journal names the boundary.
+   A contract is the minimal external input and is used verbatim. */
+static void cold_start_resource_boundary(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    CHECK(s!=NULL);
+    if (!s) { d2k_catalog_free(&cat); return; }
+    d2k_sched_set_say(s,collect,NULL);
+    task *t=fixture(s);
+    rows[0]=0;
+    strcpy(t->name,"cold.resource.example");
+    strcpy(t->ip,"203.0.113.7");
+    t->port=443; t->transport=6; t->family=4;
+    CHECK(d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,
+                                 t->trig,sizeof t->trig,&t->trig_len)==0);
+    select_resource_path(s,t);
+    CHECK(!t->measure_path[0] && !t->measure_alt[0] && !t->measure_contract);
+    CHECK(strstr(rows,"публичный ресурс не известен")!=NULL);
+    if (strstr(rows,"публичный ресурс не известен")==NULL)
+        fprintf(stderr,"путь без источника выбран молча: \"%s\"\n",rows);
+    char line[512];
+    snprintf(line,sizeof line,"%s 443 %s %lld /cold/only.png\n",
+             t->ip,t->name,(long long)2000000000LL);
+    CHECK(d2k_sched_contracts_set(s,line,1000)==1);
+    rows[0]=0;
+    select_resource_path(s,t);
+    CHECK(!strcmp(t->measure_path,"/cold/only.png") && t->measure_contract);
+    CHECK(strstr(rows,"по контракту прибора")!=NULL);
+    d2k_sched_free(s); d2k_catalog_free(&cat);
 }
 
 static void alert_ladder_cases(void) {
@@ -2104,6 +3282,12 @@ static void alert_ladder_cases(void) {
         if(i==5)t->ver.http_request_sent=0;
         (void)d2k_sched_tick(s,1000);
         CHECK((strstr(rows,"outcome=inconclusive")!=NULL)==(i==0));
+        if (i==3) {
+            char key[96];
+            snprintf(key,sizeof key,"search=%llu family=4 trial=01000000000000000000000000000000",
+                     (unsigned long long)t->report_id);
+            CHECK(strstr(rows,key)!=NULL);
+        }
         if(!i)CHECK(t->state==T_RESTING && !t->trial_installed && !cat.n_boxes);
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
@@ -2133,6 +3317,147 @@ static void quic_family_evidence(void) {
         CHECK((cat.groups && cat.groups->n_observations) == (mode==0));
         d2k_sched_free(s); d2k_catalog_free(&cat);
     }
+}
+
+/* A second address can still be using an older plan after a catalog update. */
+static int stall_h3_complete, stall_h3_error;
+static d2k_ver_result stall_h3_probe(int fd,const char *ip,uint16_t port,
+    uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
+    (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
+    CHECK(transport==17 && wire>2000 && port==443);
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,
+        .status=stall_h3_error==generic_worker_calls ? 403 : 200,
+        .body_complete=stall_h3_complete,.budget=D2K_BUDGET_PASSED};
+}
+
+static void stalled_multi_case(int mode) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    d2k_sched_set_say(s,collect,NULL);
+    uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *d[2]={a,b};
+    CHECK(!d2k_test_pq_initials(t->name,a,n,b,n+1));
+    t->trig_len=d2k_qsnap_pack(d,n,2,t->trig,sizeof t->trig);
+    CHECK(quic_snap_is_multi(t->trig,t->trig_len));
+    t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+    t->trigger_code=D2K_SUSPECT_QUIC_STALL;t->trigger_planned=D2K_LINK_PLANNED_YES;
+    t->trig_snapped=1;t->state=T_VERIFY;t->own_first=2;
+    t->trial_installed=t->ver_ok=t->next_plan=t->n_plans=1;
+    if(mode==8 || mode==9) t->trigger_code=D2K_SUSPECT_SILENT;
+    if(mode==9) t->trigger_planned=D2K_LINK_PLANNED_NO;
+    strcpy(t->plans[0],"probe-after-stall");
+    strcpy(t->bound_plan_id,"plan-01234567");
+    char id[40];plan_ident(t->plans[0],id,sizeof id,t->ver_plan_id);
+    strcpy(t->trigger_executed_plan,mode ? "plan-76543210" : id);
+    if(mode==10) {
+        strcpy(t->trigger_executed_plan,id);
+        strcpy(t->bound_plan_id,id);
+    }
+    t->ver.replay_proof=1;t->ver.level=D2K_VER_HANDSHAKE;
+    verify_confirm(s,t,1000);
+    if(mode==9) {
+        CHECK(cat.n_boxes && !t->quic_data_slot && strstr(rows,"outcome=probe-confirmed"));
+        CHECK(strstr(rows,"quic_proof=handshake-only"));
+        d2k_sched_free(s);d2k_catalog_free(&cat);return;
+    }
+    CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
+    CHECK(!t->trial_installed && t->next_plan==(mode ? 0u : 1u));
+    if(mode && t->next_plan==0) {
+        CHECK(!t->ver_ok && !t->ver_seen && t->quic_data_slot==1);
+        t->next_plan=1;
+        quic_data_begin(t,mode==2 ? "other-plan" : t->plans[0]);
+        CHECK(t->quic_data_active==(mode!=2) && !t->quic_data_slot);
+        if(mode!=2 && t->quic_data_active) {
+            d2k_sched_ver_fn saved=d2k_sched_ver_hook;
+            d2k_sched_ver_hook=stall_h3_probe;
+            stall_h3_complete=mode!=3;
+            stall_h3_error=mode==6 ? 1 : mode==7 ? 2 : 0;
+            generic_worker_calls=0;
+            worker_arg *arg=calloc(1,sizeof *arg);
+            arg->s=s;arg->t=t;arg->use_fd=-1;arg->budget=25;
+            arg->trig_len=t->trig_len;memcpy(arg->trig,t->trig,t->trig_len);
+            t->state=T_VERIFY;t->job=JOB_VERIFY;t->trial_installed=1;
+            worker_run(arg);free(arg);
+            d2k_sched_ver_hook=saved;
+            CHECK(generic_worker_calls==(mode==3 ? 1 : stall_h3_error ? stall_h3_error : D2K_QUIC_REPEATS));
+            CHECK((t->ver.level==D2K_VER_APPLICATION)==(mode!=3 && !stall_h3_error));
+            t->ver_ok=mode!=4;
+            if(mode==5)t->ver.budget=D2K_BUDGET_NOT_CHECKED;
+            verify_confirm(s,t,2000);
+            if(mode==1 || mode==8 || mode==10) {
+                CHECK(cat.n_boxes && strstr(rows,"outcome=probe-confirmed"));
+            } else {
+                CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
+            }
+        }
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* No multi-datagram snapshot may be available immediately after startup.
+   A profile must still check the application after a planned-flow stall. */
+static int profile_mode;
+static d2k_ver_result profile_h3_probe(int fd,const char *ip,uint16_t port,
+    uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
+    (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
+    CHECK(transport==17 && wire==1200 && port==443);
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,
+        .status=profile_mode==2 && generic_worker_calls==2 ? 403 : 200,
+        .body_complete=profile_mode!=0 && profile_mode!=1,
+        .budget=profile_mode==3 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED};
+}
+static void stalled_profile(void) {
+    d2k_sched_ver_fn saved=d2k_sched_ver_hook;
+    d2k_sched_ver_hook=profile_h3_probe;
+    for(profile_mode=0;profile_mode<5;profile_mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_code=profile_mode==1 ? D2K_SUSPECT_SILENT : D2K_SUSPECT_QUIC_STALL;
+        t->trigger_planned=D2K_LINK_PLANNED_YES;
+        t->state=T_VERIFY;t->job=JOB_VERIFY;t->trial_installed=1;
+        worker_arg *arg=calloc(1,sizeof *arg);
+        arg->s=s;arg->t=t;arg->use_fd=-1;arg->budget=25;
+        CHECK(!d2k_quic_probe_initial(t->name,arg->trig,sizeof arg->trig,&arg->trig_len));
+        generic_worker_calls=0;
+        worker_run(arg);free(arg);
+        CHECK((t->ver.level==D2K_VER_APPLICATION)==(profile_mode==4));
+        CHECK(generic_worker_calls==(profile_mode==4 ? D2K_QUIC_REPEATS : profile_mode==2 ? 2 : 1));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_ver_hook=saved;
+}
+
+/* A new HTTPS connection is only asked for the extra response on a
+   previously planned flow that failed late. DNS has its own contract. */
+static void late_https_reuse_scope(void) {
+    task *t=calloc(1,sizeof *t);
+    CHECK(t!=NULL);
+    if(!t)return;
+    t->transport=6;t->port=443;
+    t->trigger_code=D2K_SUSPECT_FIN_RETRY;
+    t->trigger_planned=D2K_LINK_PLANNED_NO;
+    CHECK(!recheck_https_reuse(t));
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    CHECK(recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    CHECK(recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_RST;
+    CHECK(!recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->ech_offer=1;t->ech_replay=1;
+    CHECK(!recheck_https_reuse(t));
+    t->ech_replay=0;strcpy(t->ech_origin,"witness.example");
+    CHECK(recheck_https_reuse(t));
+    t->ech_offer=0;t->ech_origin[0]=0;
+    t->dns_dot=1;
+    CHECK(!recheck_https_reuse(t));
+    t->dns_dot=0;t->by_addr=1;
+    CHECK(!recheck_https_reuse(t));
+    t->by_addr=0;t->transport=17;
+    CHECK(!recheck_https_reuse(t));
+    free(t);
 }
 
 static void repeated_quic_case(int mode) {
@@ -2507,6 +3832,37 @@ static void late_quic_plan(void) {
 }
 
 #include "test_quic_pq.h"
+/* #102: identical baseline, but the last question may have been omitted
+ * for lack of addresses, exhausted budget, or a local error. */
+static void quic_incomplete_summary(void) {
+    for(int omitted=0;omitted<=3;omitted++) {
+        int partial=omitted!=0;
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        t->transport=17;t->trig_snapped=1;t->own_first=3;
+        t->state=T_ASKING;t->job=JOB_CLASSIFY;t->res_ready=1;
+        t->res.verdict=D2K_V_OPAQUE;
+        t->arm_ready=1;t->arm.original=1;t->arm.kind=D2K_QA_NOT_FOUND;
+        t->arm.incomplete=partial;t->arm.n_trace=1;
+        t->arm.trace[0].not_measured=omitted;
+        t->arm.trace[0].sent=partial?0:3;
+        d2k_sched_tick(s,1100);
+        CHECK(t->state==T_RESTING && !s->confirms && !cat.n_boxes);
+        target_cooldown *cd=cooldown_find(s,t->name,17,4);
+        CHECK(cd && cd->until_ms==1100+SCHED_INCOMPLETE_BACKOFF_MS);
+        CHECK((strstr(rows,"outcome=failed")!=NULL)==!partial);
+        CHECK((strstr(rows,"outcome=inconclusive")!=NULL)==partial);
+        CHECK((strstr(rows,"кандидаты кончились")!=NULL)==!partial);
+        CHECK(s->unknowns[0].used==partial);
+        if(partial)CHECK(s->unknowns[0].transport==17 && s->unknowns[0].count==1 &&
+                         strstr(s->unknowns[0].why,"QUIC") &&
+                         (strstr(s->unknowns[0].why,"адрес")!=NULL)==(omitted==1));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 static void split_forms(void) {
     static task t;
     t.transport=17;
@@ -2678,8 +4034,346 @@ static void local_plan_order(void) {
     d2k_sched_free(s);
 }
 
+static t16_history *tcp16_fixture(d2k_sched *s) {
+    s->tcp16=calloc(1,sizeof *s->tcp16);
+    CHECK(s->tcp16);
+    t16_lines(&s->tcp16->history,101,601);
+    s->clock_seen=1; s->now_ms=31000;
+    s->wall_base_s=1798400000;
+    d2k_sched_set_say(s,collect,NULL);
+    return &s->tcp16->history;
+}
+
+static void tcp16_storage_cases(void) {
+    char dir[]="/tmp/d2k-t16-sched-XXXXXX",path[256],sub[256];
+    if(!mkdtemp(dir)){ CHECK(0);return; }
+    snprintf(path,sizeof path,"%s/catalog.json",dir);
+    snprintf(sub,sizeof sub,"%s/measurements",dir);
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_tcp16_open(s,path,10);
+    CHECK(s->tcp16 && s->tcp16->file[0] && access(sub,F_OK)!=0);
+    t16_history *h=&s->tcp16->history;
+    t16_lines(h,101,601);
+    t16_key k;
+    CHECK(t16_key_make(h,&k,"example.org","93.184.216.17",443,6,4,1,0));
+    t16_client(h,&k,time(NULL),T16_STALL);
+    tcp16_flush(s,25,0);
+    CHECK(access(sub,F_OK)!=0);
+    d2k_sched_free(s);
+    s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_tcp16_open(s,path,30);
+    CHECK(s->tcp16 && s->tcp16->restored==1 && !s->tcp16->job.running);
+    h=&s->tcp16->history;
+    t16_lines(h,102,601);
+    CHECK(!t16_next(h,time(NULL)));
+    t16_lines(h,101,601);
+    CHECK(t16_next(h,time(NULL)) && !s->task_count);
+    CHECK(!unlink(s->tcp16->file));
+    d2k_sched_free(s);
+    CHECK(!rmdir(sub));
+    CHECK(!rmdir(dir));
+}
+
+static void tcp16_live_check(d2k_sched *s,const char *key) {
+    char file[]="/tmp/d2k-live-t16-XXXXXX";
+    int fd=mkstemp(file);
+    CHECK(fd>=0);
+    if(fd<0)return;
+    close(fd);
+    CHECK(!d2k_sched_write_live(s,file,""));
+    FILE *fp=fopen(file,"r");
+    int found=0;
+    char line[2048];
+    if(fp) {
+        while(fgets(line,sizeof line,fp))if(strstr(line,"\"tcp16\":") && strstr(line,key) &&
+             !strstr(line,".org") && !strstr(line,"93.184."))found++;
+        fclose(fp);
+    }
+    unlink(file);
+    CHECK(found==1);
+}
+
+static void tcp16_passive_cases(void) {
+    enum { CLEAN, ECH, DROPPED, APPLIED, MISSING_SHAPE, RETIRED, SHORT, NEW_LINE, STALE };
+    for(int mode=CLEAN;mode<=STALE;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        CHECK(s);
+        t16_history *h=tcp16_fixture(s);
+        d2k_sched_set_ct_query(s,client_at_close);
+        d2k_ev e={.kind=D2K_EV_HELLO,.transport=6,.family=4,
+            .low_port=443,.high_port=46445,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .planned=D2K_LINK_PLANNED_NO,.flow_incarnation=8,.flow_epoch={2}};
+        strcpy(e.name,"transfer.example.org");
+        inet_pton(AF_INET,"93.184.216.11",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        d2k_sched_event(s,&e);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w);
+        if(mode==ECH)CHECK(!retry_offer(e.name,144,e.shape,sizeof e.shape,&e.shape_len));
+        else CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,e.name,e.shape,sizeof e.shape,&e.shape_len));
+        e.kind=D2K_EV_SHAPE;
+        if(mode!=MISSING_SHAPE)d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE; e.server_hello=1; e.seen_types=8; e.num=1400;
+        if(mode==APPLIED) { e.planned=D2K_LINK_PLANNED_YES; e.execution_id=7; }
+        if(mode==STALE)e.flow_incarnation++;
+        flowwatch_direct_exchange(s,&e);
+        close_counters=(d2k_ct_info){.orig_bytes=2200,.orig_pkts=10,.reply_bytes=19500,
+            .reply_pkts=23,.counters_known=1,.tcp_state_known=1,.tcp_state=D2K_CT_TCP_ESTABLISHED};
+        if(mode==DROPPED)s->dropped_seen++;
+        if(mode==NEW_LINE)t16_lines(h,102,601);
+        if(mode==RETIRED)flowwatch_conn_reset(w,s->now_ms);
+        flowwatch_tick(s,s->now_ms);
+        CHECK(!h->count || !h->rows[0].direct);
+        if(mode!=SHORT) {close_counters.reply_pkts=63; close_counters.reply_bytes=71745;}
+        flowwatch_tick(s,s->now_ms+=SCHED_FLOWWATCH_STEP_MS);
+        if(mode==CLEAN) {
+            CHECK(h->count==1 && h->rows[0].direct && !h->rows[0].confirmed &&
+                  !h->rows[0].rx_pass && !h->rows[0].tx_pass && !t16_next(h,wall_s(s,s->now_ms)));
+            unsigned uses=h->rows[0].uses;
+        CHECK(uses==1);
+        tcp16_live_check(s,"\"direct\":1,");
+            flowwatch_tick(s,s->now_ms+=SCHED_FLOWWATCH_STEP_MS);
+            CHECK(h->rows[0].uses==uses);
+        } else CHECK(!h->count || !h->rows[0].direct);
+        CHECK(!s->confirms && !s->task_count && !cat.revision);
+        d2k_sched_free(s);
+    }
+}
+
+static int t16_probe_count;
+static d2k_vol_result t16_reply;
+static char t16_probe_path[1024];
+
+static d2k_vol_result tcp16_stub(const char *ip,uint16_t port,const char *sni,int plain,
+                                 int tls12,size_t wire,uint32_t mark) {
+    if(!ip || !*ip || !sni || !*sni || port!=443 || plain || tls12 || !wire || !mark)
+        return (d2k_vol_result){0};
+    t16_probe_count++;
+    return t16_reply;
+}
+
+static d2k_vol_result tcp16_path_stub(const char *ip,uint16_t port,const char *sni,int plain,
+                                     int tls12,size_t wire,uint32_t mark,const char *path) {
+    snprintf(t16_probe_path,sizeof t16_probe_path,"%s",path);
+    return tcp16_stub(ip,port,sni,plain,tls12,wire,mark);
+}
+
+static void tcp16_background_cases(void) {
+    d2k_sched_vol_fn saved=d2k_sched_vol_hook;
+    d2k_sched_vol_path_fn saved_path=d2k_sched_vol_path_hook;
+    d2k_sched_vol_hook=tcp16_stub; d2k_sched_vol_path_hook=tcp16_path_stub;
+    enum { PASSED, UNKNOWN, CHANGED, REPLACED, WARM, STORED, EXISTING, CHALLENGE, CLIENT,
+           CHANGE_SIDE, TX_AGAIN, TX_THEN_RX, DISCOVERED, BAD_PATH, NEW_CLIENT };
+    for(int mode=PASSED;mode<=NEW_CLIENT;mode++) {
+        d2k_cat_binding bd={.level=3,.shape=1,.family=4,.transport=6,.enabled=1};
+        d2k_cat_box box={.binds=&bd,.n_binds=1};
+        d2k_catalog cat={0};
+        strcpy(bd.target,"transfer.example.org"); strcpy(bd.kind,"name");
+        strcpy(bd.probe_path,"/image.png"); strcpy(bd.plan_id,"p");
+        if(mode==EXISTING) {cat.boxes=&box;cat.n_boxes=1;}
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        t16_history *h=tcp16_fixture(s);
+        t16_key k;
+        CHECK(t16_key_make(h,&k,bd.target,"93.184.216.11",443,6,4,1,0));
+        int64_t now=wall_s(s,s->now_ms);
+        if(mode!=TX_AGAIN && mode!=TX_THEN_RX)t16_client(h,&k,now-1200,T16_STALL);
+        if(mode==TX_AGAIN || mode==TX_THEN_RX)
+            t16_measure(h,&k,&(d2k_vol_result){.verdict=D2K_VOL_CUT,.at_kb=18},now-1199);
+        else t16_measure_resource(h,&k,&(d2k_vol_result){.rx_cut=1},now-1199,
+                                  mode==STORED?"/history.jpg":NULL,0);
+        t16_reply=(d2k_vol_result){.rx_cut=1,.rx_at_kb=17,.probes=3,.rx_compressed_complete=1};
+        if(mode==PASSED)t16_reply=(d2k_vol_result){.rx_direct_complete=1,.verdict=D2K_VOL_PASSED,.probes=2};
+        if(mode==UNKNOWN)t16_reply=(d2k_vol_result){.rx_unmeasured=1,.probes=1};
+        if(mode==CHALLENGE)t16_reply.rx_challenge=1;
+        if(mode==DISCOVERED || mode==BAD_PATH) {
+            /* A complete small root provided a same-host public path. Only
+             * the measured path and range may be used for the new probe. */
+            strcpy(t16_reply.measured_path,mode==DISCOVERED?"/learned.css":"/private?token=1");
+            t16_reply.range_len=32768;
+        }
+        if(mode==CHANGE_SIDE || mode==TX_AGAIN)
+            t16_reply=(d2k_vol_result){.verdict=D2K_VOL_CUT,.at_kb=18,.probes=3,
+                                      .rx_direct_complete=mode==TX_AGAIN};
+        if(mode==CLIENT)t16_client(h,&k,now,T16_PASS);
+        s->measure_mark=0x2d;
+        t16_probe_path[0]=0; t16_probe_count=0;
+        task *pending=test_task_at(s,0);
+        pending->state=T_QUEUED;
+        real_spawn=1;
+        CHECK(!tcp16_tick(s,s->now_ms) && !s->tcp16->job.running);
+        pending->state=T_FREE;
+        s->tcp16->poll_at=0; s->limiter=MEAS_LIM_CPU;
+        CHECK(!tcp16_tick(s,s->now_ms) && !s->tcp16->job.running);
+        s->tcp16->poll_at=0; s->limiter=0;
+        tcp16_tick(s,s->now_ms);
+        if(mode==CLIENT) {
+            CHECK(!s->tcp16->job.running && !t16_probe_count);
+            d2k_sched_free(s); real_spawn=0; continue;
+        }
+        CHECK(s->tcp16->job.running && !measurements_in_flight(s));
+        for(int i=0;i<100 && !__atomic_load_n(&s->tcp16->job.ready,__ATOMIC_ACQUIRE);i++)
+            poll(NULL,0,5);
+        CHECK(__atomic_load_n(&s->tcp16->job.ready,__ATOMIC_ACQUIRE));
+        if(mode==CHANGED)t16_lines(h,102,601);
+        if(mode==REPLACED)pending->state=T_QUEUED;
+        if(mode==NEW_CLIENT)t16_client(h,&k,now+1,T16_PASS);
+        real_spawn=0; capture_spawn=1; captured_worker=NULL;
+        s->now_ms+=2000;
+        tcp16_tick(s,s->now_ms);
+        CHECK(!s->tcp16->job.running && t16_probe_count==1 && !cat.revision && !s->confirms);
+        const t16_row *r=t16_find(h,&k);
+        if(mode==CHANGED || mode==REPLACED || mode==NEW_CLIENT)CHECK(r && r->checked==now-1199);
+        else CHECK(r && r->checked==now+2 && r->retry>now+2);
+        if(mode==EXISTING)CHECK(!strcmp(t16_probe_path,"/image.png") && bd.enabled && bd.level==3);
+        if(mode==BAD_PATH)CHECK(!*r->resource);
+        if(mode==WARM || mode==STORED || mode==TX_AGAIN || mode==DISCOVERED) {
+            tcp16_live_check(s,"\"probes\":3,");
+            CHECK(captured_worker && captured_worker->t->state==T_ASKING &&
+                captured_worker->t->vol_done && (mode==TX_AGAIN?
+                    captured_worker->t->vol_measured.verdict==D2K_VOL_CUT:captured_worker->t->vol_measured.rx_cut));
+            if(captured_worker) {
+                task *warm=captured_worker->t;
+                warm->th_live=0;
+                if(mode==STORED)CHECK(!strcmp(warm->measure_path,"/history.jpg") &&
+                                       !strcmp(t16_probe_path,warm->measure_path));
+                worker_volume(s,warm,(d2k_hello){.bytes=warm->trig,.len=warm->trig_len});
+                CHECK(t16_probe_count==1 && (mode==TX_AGAIN?warm->vol.verdict==D2K_VOL_CUT:warm->vol.rx_cut));
+                if(mode==DISCOVERED)CHECK(!*t16_probe_path && !strcmp(warm->vol_path,"/learned.css") &&
+                    !strcmp(warm->measure_path,warm->vol_path) && warm->measure_range==32768);
+                t16_lines(h,102,601);
+                d2k_sched_tick(s,s->now_ms+1);
+                CHECK(warm->state==T_FREE && !cat.n_boxes && !s->confirms);
+            }
+        } else {
+            CHECK(!captured_worker);
+            if(captured_worker)captured_worker->t->th_live=0;
+        }
+        capture_spawn=0; captured_worker=NULL;
+        d2k_sched_free(s);
+    }
+    d2k_sched_vol_hook=saved; d2k_sched_vol_path_hook=saved_path;
+}
+
+static void tcp16_ordinary_close_cases(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    strcpy(t->name,"clean.example.org"); strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->tcp16_generation=h->generation[0];
+    t->vol_done=1; t->vol_port=443; strcpy(t->vol_ip,t->ip);
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_direct_complete=1,.verdict=D2K_VOL_PASSED};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==1 && !h->rows[0].stall && !t16_next(h,wall_s(s,s->now_ms)+T16_REFRESH+1));
+    strcpy(t->ip,"93.184.216.12"); strcpy(t->vol_ip,t->ip);
+    t->tcp16_measured=0;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_challenge=1,.rx_short=1,.rx_unmeasured=1};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==2 && !h->rows[1].stall && !t16_next(h,wall_s(s,s->now_ms)+T16_RETRY+1));
+    d2k_sched_free(s);
+}
+
+static void tcp16_order_cases(void) {
+    d2k_cat_plan plan={.proto="tls",.text="line-approved",.enabled=1};
+    uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(plan.text,plan.id,sizeof plan.id,wire);
+    d2k_cat_binding bd={.enabled=1,.level=3,.family=4,.transport=6,.shape=1,
+        .verified_by=D2K_VERBY_PROBE,.budget=D2K_CAT_BUDGET_PASSED};
+    strcpy(bd.kind,"name"); strcpy(bd.target,"old.example.org"); strcpy(bd.plan_id,plan.id);
+    d2k_cat_box box={.plans=&plan,.n_plans=1,.binds=&bd,.n_binds=1};
+    strcpy(box.id,"source");
+    d2k_catalog cat={.boxes=&box,.n_boxes=1};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    strcpy(t->name,bd.target); strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->tcp16_generation=h->generation[0];
+    t->vol_done=1; t->vol_port=443; strcpy(t->vol_ip,t->ip);
+    t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_cut=1,.rx_at_kb=17};
+    t->ver=(d2k_ver_result){.level=D2K_VER_APPLICATION,.body_complete=1,
+        .name_ok=1,.status=200,.budget=D2K_BUDGET_PASSED,.fd=-1};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==1 && h->rows[0].stall && h->rows[0].rx_cut);
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->ver_ok=1; t->partial_finishing=1;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->partial_finishing=0; t->ver.status=403;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->ver.status=200;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(h->rows[0].confirmed && !strcmp(h->rows[0].plan,plan.id));
+    strcpy(t->ip,"93.184.216.99"); strcpy(t->name,"fresh.example.net");
+    t->fp=(d2k_cat_fp){.method=D2K_FP_METHOD,.n_sig=1};
+    strcpy(t->fp.sig[0].kind,"rx-volume"); t->fp.sig[0].volume=17;
+    t->ver_ok=0;
+    CHECK(known_plans(s,t)==1 && !strcmp(t->plans[0],plan.text) &&
+          !strcmp(t->plan_boxes[0],box.id) && !s->confirms && !cat.revision);
+    CHECK(!known_plans(s,t)); /* the next trial cannot repeat the same text */
+    t->n_tried=0;
+    t->ech_offer=1; CHECK(!known_plans(s,t)); t->ech_offer=0;
+    t->vol.rx_cut=0; t->vol.verdict=D2K_VOL_CUT;
+    CHECK(!known_plans(s,t));
+    t->vol.rx_cut=1;
+    bd.recheck_since=1; CHECK(!known_plans(s,t)); bd.recheck_since=0;
+    bd.enabled=0; CHECK(!known_plans(s,t)); bd.enabled=1;
+    bd.budget=D2K_CAT_BUDGET_CUT; CHECK(!known_plans(s,t)); bd.budget=D2K_CAT_BUDGET_PASSED;
+    strcpy(t->ip,"93.184.217.99"); CHECK(!known_plans(s,t));
+    strcpy(t->ip,"93.184.216.99");
+    t16_lines(h,102,601); t16_lines(h,101,601);
+    CHECK(!known_plans(s,t)); /* job from an earlier generation */
+    t->tcp16_generation=h->generation[0];
+    CHECK(known_plans(s,t)==1);
+    CHECK(cat.n_boxes==1 && box.n_binds==1 && !strcmp(bd.target,"old.example.org"));
+    d2k_sched_free(s);
+}
+
+static void tcp16_cooldown_cases(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    t->tcp16_generation=h->generation[0];
+    strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->vol.rx_cut=1; t->vol.rx_at_kb=17;
+    d2k_ev ev={.kind=D2K_EV_SUSPECT,.transport=6,.family=4,.client_side=D2K_CLIENT_SIDE_HIGH,
+        .client_shape=D2K_SHAPE_MODERN,.high_port=41844,.low_port=443,.code=D2K_SUSPECT_TCP_STALL};
+    inet_pton(AF_INET,t->ip,ev.low_ip);
+    inet_pton(AF_INET,"192.168.1.20",ev.high_ip);
+    cooldown_record(s,t,2);
+    CHECK(cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.low_ip[3]++;
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.low_ip[3]--; ev.client_shape=D2K_LINK_SHAPE_ECH_TCP;
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.client_shape=1; t16_lines(h,102,601);
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    cooldown_record(s,t,1); /* challenge stays origin-scoped */
+    ev.low_ip[3]++;
+    CHECK(cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    d2k_sched_free(s);
+}
+
 int main(void) {
+    tcp16_storage_cases();
+    tcp16_cooldown_cases();
+    tcp16_ordinary_close_cases();
+    tcp16_order_cases();
+    tcp16_background_cases();
+    tcp16_passive_cases();
+    snapshot_volume_reuse();
+    cached_client_form();
+    parallel_client_forms();
+    ordinary_client_form();
     local_plan_order();
+    quic_incomplete_summary();
     split_forms();
     late_quic_plan();
     bound_h3_stall();
@@ -2699,7 +4393,23 @@ int main(void) {
     }
     survey_resume_cases();
     quic_family_evidence();
+    for(int mode=0;mode<=10;mode++)stalled_multi_case(mode);
+    stalled_profile();
+    late_https_reuse_scope();
     for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
+    fin_and_probe_alert();
+    queued_late_observation();
+    client_packet_boundary();
+    for(int i=PRIORITY_LATE;i<=PRIORITY_LATE_DROP;i++)client_retry_during_probe(i);
+    client_close_sample();
+    for(int grease=0;grease<=1;grease++) {
+        for(int repeat=0;repeat<=3;repeat++)
+            client_after_cut(repeat,grease,D2K_SUSPECT_RST_AFTER_APP);
+        client_after_cut(0,grease,D2K_SUSPECT_FIN_RETRY);
+        client_after_cut(1,grease,D2K_SUSPECT_FIN_RETRY);
+    }
+    missing_https_resource();
+    cold_start_resource_boundary();
     alert_ladder_cases();
     raw_snapshot_origin();
     client_snapshot_cases();
@@ -2769,6 +4479,7 @@ int main(void) {
     installed_family_skips_plan_news();
     ipv6_late_silence_checks_verified_ipv4();
     silent_http_log();
+    refusal_context();
     retry_http_after_tls();
     retry_keeps_client_context(0);
     retry_keeps_client_context(1);
@@ -2862,6 +4573,17 @@ int main(void) {
         CHECK(strstr(rows,expected));
     }
     task *t = fixture(s);
+    t->probes=6;t->ask_probes=3;
+    t->vol.rx_cut=t->vol.rx_from_client=1;t->vol.rx_at_kb=27;t->vol.rx_alert=10;
+    search_report(s,t,900,"failed",NULL,"unconfirmed");
+    CHECK(strstr(rows,"probe_units=9 ") && strstr(rows,"ask_units=3 task_units=6 "));
+    CHECK(strstr(rows,"rx_source=client rx_kb=27 probe_alert=10 "));
+    CHECK(strstr(rows," plan=- why=unconfirmed"));
+    CHECK(!strstr(rows,"quic_proof="));
+    t=fixture(s);t->vol.rx_cut=t->vol.rx_silent_after_handshake=1;
+    search_report(s,t,900,"failed",NULL,"unconfirmed");
+    CHECK(strstr(rows,"rx_source=no-headers rx_kb=- "));
+    t=fixture(s);
     /* Real launch → pthread_create failure → reset used to lose the report. */
     CHECK(launch_task(s, t) == 0);
     CHECK(strstr(rows, "итог поиска:") != NULL);
@@ -3110,6 +4832,38 @@ int main(void) {
         vol_asks = 0;
         d2k_hello trig = {0};
         trig.bytes = t->trig; trig.len = t->trig_len;
+        vol_challenge_path="/witness.css";
+        worker_volume(s,t,trig);
+        CHECK(vol_asks==1 && !t->vol.rx_cut && t->vol.rx_challenge && t->vol.rx_unmeasured);
+        vol_asks=0; t->vol_done=0;
+        vol_challenge_path="/observed.css";
+        worker_volume(s,t,trig);
+        CHECK(vol_asks==2 && t->vol.rx_challenge && t->vol.rx_unmeasured && !t->vol.rx_short);
+        CHECK(!t->vol.rx_cut && !strcmp(t->measure_path,"/witness.css") &&
+              strstr(t->vol.rx_reason,"3251/5164") && !t->vol.measured_path[0]);
+        vol_asks=0; t->vol_done=0;
+        vol_challenge_path=NULL;
+        /* #86. A silent control cannot displace an observed resource on
+           which an independent pair actually reproduced the partial body. */
+        vol_silent_path="/witness.css";
+        worker_volume(s,t,trig);
+        CHECK(vol_asks==2 && t->vol.rx_cut && !t->vol.rx_silent_after_handshake &&
+              t->vol.rx_at_kb==15 && !strcmp(t->measure_path,"/observed.css") &&
+              t->measure_range==24576);
+        vol_asks=0;t->vol_done=0;
+        strcpy(t->measure_path,"/witness.css");
+        vol_cut_path=NULL;
+        worker_volume(s,t,trig);
+        CHECK(vol_asks==2 && t->vol.rx_cut && t->vol.rx_silent_after_handshake &&
+              !strcmp(t->measure_path,"/witness.css") && !t->vol.rx_short);
+        vol_asks=0;t->vol_done=0;
+        vol_silent_path="/observed.css";
+        worker_volume(s,t,trig);
+        CHECK(vol_asks==2 && t->vol.rx_short && !t->vol.rx_cut &&
+              !strcmp(t->measure_path,"/witness.css"));
+        vol_asks=0;t->vol_done=0;
+        vol_silent_path=NULL;vol_cut_path="/observed.css";
+        strcpy(t->measure_path,"/witness.css");
         worker_volume(s, t, trig);
         CHECK(vol_asks == 2 && !strcmp(vol_asked[0], "/witness.css") &&
               !strcmp(vol_asked[1], "/observed.css"));

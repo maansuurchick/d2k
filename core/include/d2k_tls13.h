@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -101,6 +101,10 @@ int d2k_tls_connect_probe(const d2k_tls_io *,const d2k_tls_probe_seed *,const ch
  * ходит своим приветствием, вчетверо короче браузерного, и план, чьи куски
  * помещаются в посылку на коротком приветствии, на длинном не помещается
  * вовсе — подтверждение достаётся зонду, а не человеку. */
+/* Independent public control with an outer GREASE offer (RFC 9849 §6.2.1).
+ * Never enables ECH negotiation or supplies a client connection's keys. */
+int d2k_tls_connect_grease(int fd,const char *sni,int deadline_ms,size_t want_wire,
+                           d2k_tls **out,char *err,size_t errcap);
 int d2k_tls_connect(int fd, const char *sni, int deadline_ms, size_t want_wire,
                     d2k_tls **out, char *err, size_t errcap);
 /* То же, но ALPN — список КЛИЕНТА как на проводе (protocol_name_list без
@@ -135,6 +139,8 @@ long d2k_tls_read(d2k_tls *t, uint8_t *buf, size_t cap, int wait_ms,
 /* Consumed TLS record bytes (including headers); missing is declared body only. */
 uint16_t d2k_tls_version(const d2k_tls *t);
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t);
+/* Raw EOF during a record read. Never implies authenticated closure. */
+int d2k_tls_rx_eof(const d2k_tls *t);
 uint8_t d2k_tls_rx_alert(const d2k_tls *t);
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t);
 

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -102,6 +102,7 @@ struct d2k_tls {
     d2k_tls_io io;
     uint64_t rx_wire_bytes;
     uint32_t rx_record_missing;
+    uint8_t rx_eof;
     uint8_t rx_alert;
     uint8_t  c_key[32], c_iv[12];
     uint8_t  s_key[32], s_iv[12];
@@ -172,6 +173,7 @@ static int read_exact(d2k_tls *t, uint8_t *buf, size_t n, int body, int64_t dead
             long r=t->io.read(t->io.context,buf+got,n-got,
                 left>INT32_MAX?INT32_MAX:(int)left,err,errcap);
             if(r<=0 || (size_t)r>n-got) {
+                if (!r) t->rx_eof = 1;
                 last_read_errno = r==0 ? -1 : (r<0 ? errno : EINVAL);
                 if(r==0)say(err,errcap,"measurement transport closed during TLS record");
                 else if(r>0)say(err,errcap,"measurement transport returned an invalid length");
@@ -192,6 +194,7 @@ static int read_exact(d2k_tls *t, uint8_t *buf, size_t n, int body, int64_t dead
         if (pr == 0) { continue; }
         ssize_t r = recv(t->fd, buf + got, n - got, 0);
         if (r == 0) {
+            t->rx_eof = 1;
             say(err, errcap, "соединение закрыто на %zu-м байте из %zu", got, n);
             last_read_errno = -1;
             return -1;
@@ -379,6 +382,25 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
         size_t el = (size_t)ch[q + 2] << 8 | ch[q + 3];
         q += 4;
         if (q + el > end) goto bad;
+        /* SessionTicket (RFC 5077) can be nonempty even on a client
+           offering TLS 1.3. Never present the originating session's ticket. */
+        if (et == 35 && el && d2k_t13_random(ch + q, el)) goto rnd;
+        /* Ordinary HTTPS reaches this form only for GREASE. A real ECH
+           exchange uses the separate configured-origin path. Do not carry
+           the observed encapsulation or encrypted payload into a new flow. */
+        if (et == 0xfe0d) {
+            if (el < 10 || ch[q] != 0) goto bad;
+            size_t enc = get16(ch + q + 6);
+            if (enc > el - 10) goto bad;
+            size_t payload = get16(ch + q + 8 + enc);
+            if (!payload || payload != el - 10 - enc) goto bad;
+            if (d2k_t13_random(ch + q + 5, 1) ||
+                (enc && d2k_t13_random(ch + q + 8, enc)) ||
+                d2k_t13_random(ch + q + 10 + enc, payload)) goto rnd;
+        }
+        /* A retry cookie, early data or renegotiation belongs to an
+           existing connection and is not an independent full handshake. */
+        if (et == 44 || et == 42 || (et == 0xff01 && (el != 1 || ch[q]))) goto bad;
         if (et == 43) { /* ClientHello.supported_versions */
             if (el < 3 || ch[q] != el - 1 || (ch[q] & 1)) goto bad;
             for (size_t i = q + 1; i < q + el; i += 2)
@@ -543,7 +565,7 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     int client_alpn, const uint8_t *alpn_list, size_t alpn_len,
     const d2k_tls_io *io,const d2k_tls_probe_seed *seed,
     const uint8_t *form, size_t form_len,const d2k_tls_form_probe *prepared,
-    d2k_tls **out, char *err, size_t errcap) {
+    int grease,d2k_tls **out, char *err, size_t errcap) {
     if (err && errcap) { err[0] = '\0'; }
     last_read_errno = 0;
     if(out)*out=NULL;
@@ -613,6 +635,31 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
         }
         cho.pub_p256 = p256_pub;
         have_p256 = 1;
+    }
+    /* This public transfer tests the wire form of an offer. The server
+     * and the test client still negotiate ordinary HTTPS. The extension is
+     * independent of the handshake key share and of any real ECH config.
+     * Keep its bytes unchanged if the server requests another ClientHello. */
+    uint8_t offer[46+176+256];
+    if (grease) {
+        size_t name_len=sni?strlen(sni):0;
+        if(name_len>255 || ech || prepared || form || io) {
+            say(err,errcap,"incompatible GREASE control"); free(t);return -1;
+        }
+        /* A padded inner size in 32-byte bands plus the AEAD expansion. */
+        size_t payload=176+32*(name_len/32);
+        d2k_tls_probe_seed *dummy=d2k_tls_probe_seed_new();
+        if(!dummy || d2k_t13_random(offer+46,payload)) {
+            d2k_tls_probe_seed_free(dummy);say(err,errcap,"GREASE unavailable");free(t);return -1;
+        }
+        put16(offer,0xfe0d);put16(offer+2,(uint16_t)(42+payload));
+        offer[4]=0;put16(offer+5,1);put16(offer+7,1);
+        offer[9]=dummy->random[0];
+        put16(offer+10,32);memcpy(offer+12,dummy->public_key,32);
+        put16(offer+44,(uint16_t)payload);
+        d2k_tls_probe_seed_free(dummy);
+        cho.extra=offer;
+        cho.extra_len=46+payload;
     }
     size_t ch_len;
     if (prepared) {
@@ -998,14 +1045,20 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
 int d2k_tls_connect(int fd, const char *sni, int deadline_ms, size_t want_wire,
                     d2k_tls **out, char *err, size_t errcap) {
     return tls_connect_internal(fd, sni, deadline_ms, want_wire, NULL, 0, NULL, 0,
-                                NULL,NULL,NULL,0,NULL,out, err, errcap);
+                                NULL,NULL,NULL,0,NULL,0,out, err, errcap);
+}
+
+int d2k_tls_connect_grease(int fd,const char *sni,int deadline_ms,size_t want_wire,
+                           d2k_tls **out,char *err,size_t errcap) {
+    return tls_connect_internal(fd,sni,deadline_ms,want_wire,NULL,0,NULL,0,
+                                NULL,NULL,NULL,0,NULL,1,out,err,errcap);
 }
 
 int d2k_tls_connect_alpn(int fd, const char *sni, int deadline_ms, size_t want_wire,
                          const uint8_t *alpn_list, size_t alpn_len,
                          d2k_tls **out, char *err, size_t errcap) {
     return tls_connect_internal(fd, sni, deadline_ms, want_wire, NULL, 1,
-                                alpn_list, alpn_len, NULL,NULL,NULL,0,NULL,out, err, errcap);
+                                alpn_list, alpn_len, NULL,NULL,NULL,0,NULL,0,out, err, errcap);
 }
 
 int d2k_tls_connect_io(const d2k_tls_io *io,const char *sni,int deadline_ms,size_t wire,
@@ -1014,7 +1067,7 @@ int d2k_tls_connect_io(const d2k_tls_io *io,const char *sni,int deadline_ms,size
         if(out)*out=NULL;
         say(err,cap,"invalid TLS measurement transport or ALPN");return -1;
     }
-    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,NULL,NULL,0,NULL,out,err,cap);
+    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,NULL,NULL,0,NULL,0,out,err,cap);
 }
 int d2k_tls_connect_probe(const d2k_tls_io *io,const d2k_tls_probe_seed *seed,const char *sni,
     int deadline_ms,size_t wire,const uint8_t *alpn,size_t alpn_len,d2k_tls **out,char *err,size_t cap) {
@@ -1022,7 +1075,7 @@ int d2k_tls_connect_probe(const d2k_tls_io *io,const d2k_tls_probe_seed *seed,co
         if(out)*out=NULL;
         say(err,cap,"invalid controlled TLS probe input");return -1;
     }
-    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,seed,NULL,0,NULL,out,err,cap);
+    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,seed,NULL,0,NULL,0,out,err,cap);
 }
 
 int d2k_tls_connect_ech(int fd, const char *origin, const d2k_ech_config *config,
@@ -1032,7 +1085,7 @@ int d2k_tls_connect_ech(int fd, const char *origin, const d2k_ech_config *config
         say(err, errcap, "ECH требует origin и конфигурацию"); return -1;
     }
     return tls_connect_internal(fd, origin, deadline_ms, want_wire, config, 0, NULL, 0,
-                                NULL,NULL,NULL,0,NULL,out, err, errcap);
+                                NULL,NULL,NULL,0,NULL,0,out, err, errcap);
 }
 
 int d2k_tls_connect_form(int fd, const d2k_tls_io *io, const char *sni,
@@ -1043,13 +1096,13 @@ int d2k_tls_connect_form(int fd, const d2k_tls_io *io, const char *sni,
         say(err, errcap, "нет формы клиента"); return -1;
     }
     return tls_connect_internal(fd, sni, deadline_ms, 0, NULL, 1, NULL, 0, io, NULL,
-                                form, form_len, NULL,out, err, errcap);
+                                form, form_len, NULL,0,out, err, errcap);
 }
 int d2k_tls_connect_form_probe(const d2k_tls_io *io,const d2k_tls_form_probe *probe,
     const char *sni,int deadline_ms,d2k_tls **out,char *err,size_t cap) {
     if(!io || !probe){if(out)*out=NULL;say(err,cap,"нет подготовленной формы TLS");return -1;}
     return tls_connect_internal(-1,sni,deadline_ms,0,NULL,1,NULL,0,io,NULL,
-        NULL,0,probe,out,err,cap);
+        NULL,0,probe,0,out,err,cap);
 }
 
 int d2k_tls_group(const d2k_tls *t) { return t ? t->group : 0; }
@@ -1119,6 +1172,7 @@ void d2k_tls_free(d2k_tls *t) {
 }
 
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t) { return t ? t->rx_wire_bytes + (t->v12 ? d2k_tls12_rx_wire_bytes(t->v12) : 0) : 0; }
+int d2k_tls_rx_eof(const d2k_tls *t) { return t && (t->v12 ? d2k_tls12_rx_eof(t->v12) : t->rx_eof); }
 uint8_t d2k_tls_rx_alert(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_alert(t->v12) : t->rx_alert) : 0; }
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_record_missing(t->v12) : t->rx_record_missing) : 0; }
 

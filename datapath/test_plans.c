@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -205,6 +205,22 @@ static void test_voice_class_probe(void) {
     flow.transport=17;
     CHECK(!d2k_plantab_find_voice_probe(t,&flow,100,NULL,1), "истёкший класс-план");
     CHECK(d2k_plantab_set_addr_probe(t,&key,trial,101,200,mkdeny())==-2, "шаблон QUIC принят");
+
+    /* A restored service has no install token. Do not copy the class token
+       into its execution, or match just the first bytes of an IPv6 address. */
+    d2k_addr_probe_flow key6={.family=6,.transport=17};
+    d2k_addr_probe_flow flow6={.family=6,.transport=17,.src_ip6={0x20,1,0xd,0xb8,1},
+        .dst_ip6={0x20,1,0xd,0xb8,2},.src_port_be=htons(48000),.dst_port_be=htons(50004)};
+    d2k_plan *class6=voice_plan(), *service6=voice_plan();
+    uint8_t id[16]={1};
+    CHECK(!d2k_plantab_set_addr_probe(t,&key6,trial,102,200,class6),"restore IPv6 class");
+    CHECK(!d2k_plantab_set_endpoint(t,flow6.dst_ip6,6,flow6.dst_port_be,103,service6,
+          D2K_PLAN_SHAPE_VOICE),"restore IPv6 voice endpoint");
+    CHECK(d2k_plantab_find_voice_probe(t,&flow6,104,id,1)==service6 &&
+          !memcmp(id,(const uint8_t[16]){0},16),"restored endpoint inherited class token");
+    flow6.dst_ip6[15]++;
+    CHECK(d2k_plantab_find_voice_probe(t,&flow6,105,id,1)==class6 &&
+          !memcmp(id,trial,16),"another IPv6 endpoint lost the class");
     d2k_plantab_free(t);
 }
 
@@ -506,6 +522,11 @@ static void test_record_endpoint_stream_candidate(void) {
 
 #include "d2k_preflight_lease.h"
 #include <arpa/inet.h>
+static int rx_watch_adds,rx_watch_dels;
+static void rx_test_watch(const d2k_pf_scope *scope,uint16_t sport,const uint8_t id[16],uint64_t until) {
+    CHECK(scope->client[1]==1 && scope->server[1]==2 && sport==21 && id[0]==1,"rx exact watch");
+    if(until) { CHECK(until==30,"rx watch expiry");rx_watch_adds++; } else rx_watch_dels++;
+}
 static void rx_trial(void) {
     const uint8_t epoch[16]={3};
     d2k_plantab *t=d2k_plantab_new(1);
@@ -544,10 +565,85 @@ static void rx_trial(void) {
     CHECK(!d2k_rx_trial_set(t,&a,13,20,id,mktcp()),"rx reinstall");
     d2k_plantab_clear_probes(t);
     CHECK(!d2k_rx_trial_find(t,&a,21,epoch,1,14),"rx disconnect");
+    d2k_rx_trial_watch(t,rx_test_watch);
+    p=mktcp();
+    CHECK(!d2k_rx_trial_set_goal(t,&a,20,30,id,p,45056),"rx progress install");
+    CHECK(!rx_watch_adds && !d2k_rx_trial_keep(t,&a,id,21),"no use before test");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,21)==p && d2k_plantab_binding(t,p,&ctx),"rx goal owner");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,21)==p && rx_watch_adds==1,"one watch");
+    CHECK(d2k_rx_trial_goal(t,p)==45056 && !d2k_rx_trial_keep(t,&a,id,21),"no keep before progress");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,1,45055,22),"short answer");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,other,epoch,1,45056,22),"wrong trial");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,2,45056,22),"wrong incarnation");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,(uint8_t[16]){4},1,45056,22),"wrong epoch");
+    CHECK(!rx_watch_dels && !d2k_rx_trial_find(t,&a,22,epoch,2,22),"no early reuse");
+    CHECK(d2k_rx_trial_progress(t,&ctx,id,epoch,1,45056,23) && rx_watch_dels==1,"stop on progress");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,1,46000,24),"one observation");
+    CHECK(!d2k_rx_trial_keep(t,&a,other,24) && !d2k_rx_trial_find(t,&a,22,epoch,2,24),"await owner");
+    CHECK(d2k_rx_trial_keep(t,&a,id,25) && d2k_rx_trial_find(t,&a,22,epoch,2,25)==p,"scoped reuse");
+    d2k_pf_scope b=a;b.client[1]++;
+    CHECK(!d2k_rx_trial_find(t,&b,22,epoch,3,26) && !d2k_rx_trial_goal(t,p),"no other client or new watch");
+    CHECK(!d2k_rx_trial_keep(t,&a,id,30) && !d2k_rx_trial_find(t,&a,22,epoch,2,30),"never extend");
+    CHECK(rx_watch_adds==1 && rx_watch_dels==1,"no duplicate capture");
+    d2k_plantab_free(t);
+}
+
+static void tcp16_network(void) {
+    d2k_plantab *t=d2k_plantab_new(8);
+    const uint8_t first[16]={104,18,63,125}, other[16]={172,67,70,222}, unrelated[16]={192,0,2,3};
+    const uint8_t id[16]={1}, next[16]={2}, local[16]={192,0,2,22};
+    const uint8_t v6[16]={0x26,0x06,0x47,0x00,0x47,0x00,0,0,0,0,0,0,0,0,0x11,0x11};
+    const uint8_t name[]="new.example";
+    d2k_plan *p=mktcp();
+    uint16_t port=htons(443),sport=htons(41567);
+    d2k_tcp16_scope s={.family=4,.shape=D2K_PLAN_SHAPE_MODERN,.asn=13335};
+    CHECK(!d2k_tcp16_install(t,&s,1,100,id,p),"install TCP16");
+    CHECK(d2k_tcp16_find(t,name,sizeof name-1,local,other,4,1,0,port,2)==p,
+          "first new name in another prefix of AS13335");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,2)==p,
+          "first no-SNI connection in another prefix of AS13335");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,first,4,1,0,port,2)==p &&
+          !d2k_tcp16_find(t,NULL,0,local,unrelated,4,1,0,port,2),"AS boundaries");
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,2) &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,0,htons(80),2) &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,sport,port,2),"isolate family/port/controller");
+    for(unsigned k=0;k<=D2K_PLAN_SHAPE_DNS;k++)if(k!=D2K_PLAN_SHAPE_MODERN)
+        CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,k,0,port,2),"shape isolation");
+    d2k_binding_context binding;
+    CHECK(d2k_plantab_binding(t,p,&binding) && binding.kind==D2K_BIND_TCP16 && !binding.temporary &&
+          d2k_plantab_find_by_binding(t,&binding,2)==p,"network plan identity");
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,100000001) &&
+          !d2k_plantab_find_by_binding(t,&binding,100000001),"expiry at lookup");
+    d2k_plan *newer=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,4,200,next,newer) && !d2k_plantab_find_by_binding(t,&binding,5) &&
+          !d2k_tcp16_install(t,&s,5,0,id,NULL) &&
+          d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,6)==newer,"late removal cannot clear newer");
+    s.family=6;
+    d2k_plan *ipv6=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,5,200,id,ipv6) &&
+          d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,6)==ipv6,"IPv6 independent");
+    s.family=4;
+    s.sport_be=sport;
+    memcpy(s.src,local,16);
+    memcpy(s.dst,unrelated,16);
+    CHECK(d2k_tcp16_install(t,&s,6,10,id,mktcp())<0,"wrong trial AS");
+    memcpy(s.dst,first,16);
+    d2k_plan *probe=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,7,10,id,probe),"trial");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,first,4,1,sport,port,7)==probe &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,sport,port,7) &&
+          !d2k_tcp16_find(t,NULL,0,unrelated,first,4,1,sport,port,7) &&
+          d2k_tcp16_find(t,NULL,0,local,first,4,1,0,port,7)==newer,"scoped trial");
+    CHECK(!d2k_tcp16_install(t,&s,8,0,id,NULL) &&
+          !d2k_tcp16_find(t,NULL,0,local,first,4,1,sport,port,9),"trial cleanup");
+    d2k_plantab_clear_probes(t);
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,9) &&
+          !d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,9),"disconnect clears network leases");
     d2k_plantab_free(t);
 }
 
 int main(void) {
+    tcp16_network();
     rx_trial();
     test_record_endpoint_stream_candidate();
     test_endpoint_trial_cleanup();
@@ -653,14 +749,54 @@ int main(void) {
     {
         d2k_plantab *t = d2k_plantab_new(1);
         char name[64];
-        for (size_t i = 0; i < D2K_PLAN_SUFFIX_MAX; i++) {
+        const uint8_t exact[] = "own.g0.example.com", child[] = "child.g0.example.com";
+        d2k_plan *own = mktcp();
+        CHECK(!d2k_plantab_set_name_family(t,exact,sizeof exact-1,1,own,1,0,4),
+              "fill the exact table independently of learned areas");
+        for (size_t i = 0; i < 130; i++) {
             snprintf(name, sizeof name, "g%zu.example.com", i);
-            CHECK(!d2k_plantab_set_suffix_family(t, (const uint8_t *)name, strlen(name), 1, mkplan(), 1, 4),
-                "bounded area insertion");
+            if (d2k_plantab_set_suffix_family(t, (const uint8_t *)name, strlen(name), 1, mkplan(), 1, 4)) {
+                CHECK(0, "#97: cannot grow beyond 64 learned families");
+                break;
+            }
         }
-        CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"overflow.example.com", 20, 1, mkplan(), 1, 4) == -1,
-            "area overflow refuses without eviction");
-        CHECK(d2k_plantab_find(t, (const uint8_t *)"new.g0.example.com", 18, 0, 2, 1), "old group survives overflow");
+        CHECK(d2k_plantab_find(t,(const uint8_t *)"c.g129.example.com",18,0,2,1),
+              "last family is usable after growth");
+        for (size_t i = 0; i < 512; i++) {
+            snprintf(name, sizeof name, "b%zu.g0.example.com", i);
+            if (d2k_plantab_set_bypass_family(t,(const uint8_t *)name,strlen(name),6,1,4)) {
+                CHECK(0, "#97: cannot grow beyond 256 exceptions");
+                break;
+            }
+        }
+        CHECK(!d2k_plantab_set_bypass_family(t,child,sizeof child-1,6,1,4),
+              "add exception after growth");
+        CHECK(d2k_plantab_suffix_count(t)==130 && d2k_plantab_bypass_count(t)==513,
+              "reported area sizes are independent of the full exact table");
+        CHECK(!d2k_plantab_find(t,child,sizeof child-1,0,2,1) &&
+              !d2k_plantab_find(t,(const uint8_t *)"B511.G0.EXAMPLE.COM",19,0,2,1),
+              "late exceptions bypass inherited plans, including mixed-case input");
+        CHECK(d2k_plantab_find(t,exact,sizeof exact-1,0,2,1)==own && d2k_plantab_count(t)==1,
+              "growing both area tables cannot evict the exact binding");
+        for (size_t i = 0; i < 512; i++) {
+            snprintf(name,sizeof name,"b%zu.g0.example.com",i);
+            if (d2k_plantab_del_bypass_family(t,(const uint8_t *)name,strlen(name),6,1,4)!=1) {
+                CHECK(0,"all exceptions removable after growth"); break;
+            }
+        }
+        CHECK(!d2k_plantab_find(t,child,sizeof child-1,0,2,1) &&
+              d2k_plantab_del_bypass_family(t,child,sizeof child-1,6,1,4)==1 &&
+              d2k_plantab_find(t,child,sizeof child-1,0,2,1),
+              "only removing the matching exception restores inheritance");
+        for(size_t i=1;i<130;i++) {
+            snprintf(name,sizeof name,"G%zu.example.com",i);
+            if(d2k_plantab_del_suffix_family(t,(const uint8_t *)name,strlen(name),6,1,4)!=1) {
+                CHECK(0,"all matching suffixes removable after growth");break;
+            }
+        }
+        CHECK(d2k_plantab_find(t, (const uint8_t *)"new.g0.example.com", 18, 0, 2, 1), "old group survives growth and shrink");
+        CHECK(d2k_plantab_suffix_count(t)==1 && !d2k_plantab_bypass_count(t),
+              "area diagnostics report live rows after shrinking");
         CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"bad..example.com", 16, 1, mkplan(), 1, 4) == -2,
             "invalid labels rejected");
         CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"example.com", 11, 1, mkplan(), 0, 4) == -2,

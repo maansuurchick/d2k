@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -61,7 +61,8 @@
 typedef long (*d2k_http_read_fn)(void *, uint8_t *, size_t, int, char *, size_t);
 typedef struct {
     int status, complete, connection_close, local_limit;
-    uint64_t body_bytes;
+    uint64_t body_bytes, body_expected;
+    int has_length, chunked, framing_valid, encoding, challenge;
     char location[2048];
     d2k_http_reply_result reply;
 } d2k_http_read_result;
@@ -97,6 +98,7 @@ typedef struct {
      * Для WARP это разные диагнозы, и обход у них разный. */
     uint64_t server_records;
     uint8_t  http_version;   /* 1 or 2, from authenticated ALPN */
+    uint8_t header_eof; /* read returned EOF before final HTTP/1 headers */
     uint8_t rx_tls_alert; /* explicit peer alert after handshake, zero otherwise */
     uint64_t rx_tls_wire_bytes; /* actual TLS recv bytes after handshake, incl. record headers */
     uint32_t rx_tls_record_missing; /* missing declared record body; not plaintext */
@@ -186,6 +188,9 @@ typedef struct {
     int      budget;
     unsigned budget_need;     /* 2 × бюджет коробки, пакетов с данными */
     unsigned budget_packets;  /* сколько пакетов с данными поток перенёс к итогу */
+    int tcp_pair;              /* one optional, independent same-connection GET */
+    int tcp_pair_sent;
+    uint64_t tcp_pair_bytes;
     unsigned budget_requests; /* запросов на потоке, включая первый */
     unsigned doh_replies;     /* fully validated DNS replies on this stream */
     /* Текст кириллический, то есть по два байта на символ, и к нему ещё
@@ -242,6 +247,14 @@ typedef struct {
  * кандидата перед зондом и снимает после. */
 void d2k_verify_proxy_post(int active);
 void d2k_verify_budget_set(unsigned budget_packets);
+/* For a stalled, previously planned HTTPS flow, finish a further GET
+ * on this connection after the packet threshold. Scoped to one worker. */
+void d2k_verify_tcp_reuse_set(int active);
+enum { D2K_PAIR_NONE, D2K_PAIR_PASS, D2K_PAIR_SILENT, D2K_PAIR_UNKNOWN };
+void d2k_verify_tcp_pair_set(unsigned min_body_bytes);
+/* Thread-scoped, borrowed input. NULL clears it. 1 = supported form,
+ * 2 = certificate compression replaced with padding, 0 = unavailable. */
+int d2k_verify_https_form_set(const uint8_t *,size_t,const char *sni,int grease);
 /* Форма приветствия клиента для зонда QUIC (задача 66): его собственный
    первый полёт пойдёт тем же числом датаграмм той же длины, что у клиента.
    NULL или нулевое n — как раньше. Поточная настройка: ставится перед одной
@@ -266,6 +279,14 @@ extern d2k_verify_packets_fn d2k_verify_packets_hook;
 /* Same verifier and protocol, with a public stylesheet witness instead of /.
  * NULL preserves /. No arbitrary URI, credentials, query strings or redirects
  * to a different host are accepted. mark must be set before connect(). */
+/* A measurement may need its private plan installed after connect and
+ * before ClientHello. Return zero to abort without sending application data. */
+typedef int (*d2k_tls_ready_fn)(void *,int);
+typedef enum {
+    D2K_CHECK_TLS13=0,D2K_CHECK_TLS12,D2K_CHECK_GREASE
+} d2k_control_tls;
+d2k_ver_result d2k_verify_range_control(const char *ip,const char *sni,const char *path,
+    d2k_control_tls form,uint32_t mark,int bytes,d2k_tls_ready_fn ready,void *context);
 d2k_ver_result d2k_verify_probe_path_range_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     int encoding, uint32_t mark, const char *path, int range_len);

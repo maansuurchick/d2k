@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -71,11 +71,20 @@ typedef struct {
     size_t syn_len;
     d2k_key key;
     uint64_t started_ns;
-    uint8_t pieces, client_side;
+    uint8_t pieces, client_side, provider;
     d2k_pf_stage stage;
     uint8_t plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
 } preflight_context;
+
+/* Only a failed automatic preparation is paused. No plan or DNS state
+ * changes, and a probe on another egress or address is independent. */
+struct provider_pause {
+    struct provider_pause *next;
+    uint64_t since_ns;
+    uint32_t path;
+    d2k_addr dst;
+};
 
 /* Bounded handoff from the silence detector to the first observation.
  * A collision loses an optimization, never the normal observation. */
@@ -99,6 +108,7 @@ struct d2k_session {
     void *lowport_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
+    struct provider_pause *provider_pauses;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
     size_t provider_probe_len;
     size_t preflight_send_cap;
@@ -436,6 +446,11 @@ void d2k_session_free(d2k_session *s) {
         return;
     }
     d2k_provider_ips_free(&s->provider_ips);
+    while (s->provider_pauses) {
+        struct provider_pause *p=s->provider_pauses;
+        s->provider_pauses=p->next;
+        free(p);
+    }
     d2k_pf_table_free(&s->preflight);
     d2k_pf_lease_free(&s->preflight_leases);
     free(s->preflight_contexts);
@@ -512,14 +527,64 @@ static preflight_context *preflight_context_for(d2k_session *s,const d2k_key *ke
     preflight_context *c=&s->preflight_contexts[slot];
     return c->used && d2k_key_equal(&c->key,key) ? c : NULL;
 }
+/* Allow ordinary TLS and the controller's verifier through for one search
+ * window (SCHED_QUIET_MS). Retries do not extend the pause. Only look here
+ * on a new provider SYN or its timeout, never on established traffic. */
+static int provider_paused(d2k_session *s,const d2k_addr *dst,uint32_t path,uint64_t now) {
+    struct provider_pause **link=&s->provider_pauses;
+    while (*link) {
+        struct provider_pause *p=*link;
+        if (now-p->since_ns>=UINT64_C(600000000000)) {
+            *link=p->next;
+            free(p);
+            continue;
+        }
+        if (path==p->path && dst->family==p->dst.family &&
+            !memcmp(dst->bytes,p->dst.bytes,dst->family==4 ? 4 : 16)) return 1;
+        link=&p->next;
+    }
+    return 0;
+}
+static void provider_timeout(d2k_session *s,const preflight_context *c,uint64_t now) {
+    d2k_hold_info v;
+    if (!d2k_hold_parse(c->syn,c->syn_len,&v) || provider_paused(s,&v.dst,c->path,now)) return;
+    struct provider_pause *p=malloc(sizeof *p);
+    if (!p) return;
+    *p=(struct provider_pause){.next=s->provider_pauses,.dst=v.dst,.path=c->path,.since_ns=now};
+    s->provider_pauses=p;
+}
+static int provider_in_progress(d2k_session *s,const d2k_hold_info *v,
+                                const uint8_t *syn,uint32_t path) {
+    /* A SYN already released to normal processing keeps that decision
+     * on retransmission, even after the other socket finishes. */
+    const d2k_flow *flow=d2k_track_find(s->flows,&v->key);
+    if (flow && flow->saw_syn && flow->syn_seq==v->seq) return 1;
+    if (!s->preflight.timers) return 0;
+    /* The source/destination pair is contiguous in both IP headers.
+     * Both SYNs have been parsed and target TCP/443. */
+    size_t offset=v->dst.family==6 ? 8 : 12;
+    size_t size=v->dst.family==6 ? 32 : 8;
+    for (unsigned i=0;i<s->preflight_context_extent;i++) {
+        const preflight_context *c=&s->preflight_contexts[i];
+        if (c->used && c->provider && c->path==path && c->stage<=PF_PROBE_DATA &&
+            (c->syn[0]>>4)==v->dst.family && !memcmp(c->syn+offset,syn+offset,size))
+            return 1;
+    }
+    return 0;
+}
 static void preflight_progress(d2k_session *s, const d2k_key *key, uint64_t now) {
     preflight_context *c=preflight_context_for(s,key);
     if(!c)return;
     d2k_pkt p={0}; p.wire=c->syn; p.wire_len=c->syn_len;
     d2k_pf_stage stage;
     if(!d2k_pf_get_stage(&s->preflight,&p,&stage)){ c->used=0; return; }
-    if(stage==PF_GAVE_UP && c->stage!=stage)
+    if(stage==PF_GAVE_UP && c->stage!=stage) {
+        /* A missing first SYN-ACK says nothing about the preparation.
+         * PF_HANDOVER already belongs to the real client. */
+        if(c->provider && (c->stage==PF_PROBE_DATA || c->stage==PF_RESYN))
+            provider_timeout(s,c,now);
         preflight_event(s,c,now,D2K_JRN_PREFLIGHT_GAVE_UP);
+    }
     c->stage=stage;
     if(stage==PF_DONE || stage==PF_GAVE_UP)c->used=0;
 }
@@ -595,6 +660,7 @@ void d2k_session_preflight_flush(d2k_session *s,uint64_t now,d2k_pf_out *out) {
         if (!c->used) continue;
         d2k_pkt p={0};p.wire=c->syn;p.wire_len=c->syn_len;
         s->preflight_calls++;
+        c->provider=0; /* local shutdown, not a peer timeout */
         d2k_pf_abort(&s->preflight,&p,out);
         preflight_progress(s,&c->key,now);
         return; /* caller drains until next_ns=0 */
@@ -612,6 +678,7 @@ void d2k_session_preflight_abort(d2k_session *s, const uint8_t *p, size_t n,
     if(!c)return;
     d2k_pkt original={0};original.wire=c->syn;original.wire_len=c->syn_len;
     s->preflight_calls++;
+    c->provider=0; /* local send or ownership failure */
     d2k_pf_abort(&s->preflight,&original,out);
     preflight_progress(s,&v.key,now);
 }
@@ -678,7 +745,8 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
         if (lease) use = lease->plan;
     }
     int provider_ip=!use && dport==htons(443) &&
-        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
+        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL)) &&
+        !provider_paused(s,&v.dst,path,now) && !provider_in_progress(s,&v,bytes,path);
     if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
     d2k_pf_params params = provider_ip ? (d2k_pf_params){
         .window=1,.wscale=1,.pieces=1,.reference_hello=1,
@@ -700,6 +768,7 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
     if(slot>=s->preflight_context_extent)s->preflight_context_extent=slot+1;
     memset(context, 0, sizeof *context);
     context->used = 1; context->key = v.key; context->path = path;
+    context->provider = (uint8_t)provider_ip;
     memcpy(context->syn, bytes, v.total); context->syn_len = v.total;
     context->started_ns = now; context->pieces = params.pieces;
     context->client_side = v.src_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH;
@@ -756,7 +825,10 @@ static int media_peer_matches(const struct media_peer *m,uint8_t family,
 }
 
 static void media_observe(d2k_session *s,const uint8_t *name,size_t len,uint8_t family,
-                          const uint8_t *client,const uint8_t *server,uint64_t now) {
+                          const uint8_t *client,const uint8_t *server,uint16_t port,uint64_t now) {
+    /* Discord can announce a non-default WSS endpoint. Limit hints to
+       the HTTPS ports of its edge and still require the media SNI. */
+    if(port!=443 && port!=2053 && port!=2083 && port!=2087 && port!=2096 && port!=8443)return;
     static const uint8_t suffix[]=".discord.media";
     size_t n=sizeof suffix-1;
     if(len<=n || !name_same(name+len-n,n,suffix,n))return;
@@ -2901,7 +2973,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     if (!observe_only && !controller_probe && buf &&
         bufcap >= D2K_PF_OUT_MAX * D2K_PF_PACKET_MAX) {
         d2k_pf_out pf;
-        if (d2k_session_preflight_packet(s, pkt, len, now_ns, &pf)) {
+        /* Keep the same egress as the daemon's initial admission check.
+         * Rechecking on path zero would silently bypass its timeout. */
+        if (d2k_session_preflight_packet_path(s, pkt, len, now_ns, &pf, s->packet_path)) {
             out->verdict = D2K_VERDICT_DROP;
             size_t off = 0;
             for (size_t i = 0; i < pf.count; i++) {
@@ -3204,6 +3278,32 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
        наступает позже первого — сообщить только о первом значит навсегда
        оставить контроллер на уровне 2. */
     const uint8_t appdata_bit = (uint8_t)(1u << (23 - 20));
+    /* #86. Capture the ACK at the first client data after ServerHello.
+       Require subsequent server data AND its cumulative client ACK. A
+       retransmission, handshake bytes or a large conntrack packet count
+       cannot advance this measurement. Offsets wrap with TCP sequence. */
+    if(fl->rx_client_goal && fl->hello_ack_valid && fl->rev_server_hello &&
+       !controller_probe && !fl->controller_probe && !syn && !rst && ack) {
+        uint32_t offset=ack_seq-fl->hello_ack;
+        if(!fwd && inbound_ok && tcp_payload) {
+            uint32_t end=seq+tcp_payload-fl->hello_ack;
+            if(end<=INT32_MAX && end>fl->rx_client_end)fl->rx_client_end=end;
+        } else if(fwd && offset && offset<=fl->rx_client_end) {
+            if(!fl->rx_client_base && tcp_payload)fl->rx_client_base=offset;
+            if(fl->rx_client_base && offset>=fl->rx_client_base &&
+               offset-fl->rx_client_base>=fl->rx_client_goal &&
+               (fl->rev_types&appdata_bit) && fl->plan_done && !fl->damaged &&
+               fl->execution_id && fl->sends_done && !fl->sends_left && !fl->sends_failed) {
+                uint32_t bytes=offset-fl->rx_client_base;
+                fl->rx_client_goal=0;
+                if(d2k_rx_trial_progress(s->plans,&fl->execution_binding,fl->execution_trial_id,
+                                         fl->flow_epoch,fl->incarnation,bytes,now_ns)) {
+                    d2k_jrn_detail det={.tos=fl->rev_types,.server_hello=1,.planned=D2K_PLANNED_YES};
+                    d2k_journal_add_exchange_bound(s->jrn,now_ns,&key,D2K_TCP_RX_PROGRESS,bytes,&det,fl);
+                }
+            }
+        }
+    }
     uint8_t raw_proof = 0;
     if (!fl->controller_probe && !fl->saw_hello && fl->raw_seen && fl->plan_done &&
         has_payload && ack && !rst && !syn)
@@ -3301,6 +3401,20 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             rd32(t + 8) - fl->hello_ack > fl->rev_payload_after_hello;
         const int response_went_on =
             (fl->rev_types & (uint8_t)(1u << (23 - 20))) || ack_beyond;
+        enum { WAIT_CLIENT_FIN=1, WAIT_RX_RST=2 };
+        /* During the one measured client trial only, a server FIN can
+           precede a late client RST. Pass both FINs and retain the owner
+           for the existing FIN grace period. Never infer a failure here. */
+        if(fin && !rst && (!fwd || fl->pending_fin==WAIT_RX_RST) &&
+           fl->rx_client_goal && fl->rev_server_hello && response_went_on &&
+           fl->execution_id && fl->plan_done && !fl->damaged &&
+           fl->sends_done && !fl->sends_left && !fl->sends_failed) {
+            if(!fl->pending_fin)fl->pending_fin_ns=now_ns;
+            fl->pending_fin=WAIT_RX_RST;
+            d2k_capture_forget(&s->capture,&key);
+            out->skipped="закрытие пробы после ответа, ждём возможный сброс";
+            return 0;
+        }
         /* FIN клиента после ответа: поток держим до FIN/RST сервера или до
            молчания и смотрим, не повторится ли FIN с тем же концом. Повтор
            значит, что подтверждения с той стороны не пришло — сервер не
@@ -3313,7 +3427,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         if (fin && !rst && fwd && fl->saw_hello &&
             (fl->plan_done || !fl->controller_probe) && response_went_on) {
             uint32_t fin_seq = rd32(t + 4) + (uint32_t)(total - ihl - doff);
-            if (fl->pending_fin && fl->pending_fin_seq == fin_seq) {
+            if (fl->pending_fin==WAIT_CLIENT_FIN && fl->pending_fin_seq == fin_seq) {
                 d2k_jrn_detail det;
                 memset(&det, 0, sizeof det);
                 det.server_hello = fl->rev_server_hello;
@@ -3322,7 +3436,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             if (!fl->pending_fin || fl->pending_fin_seq != fin_seq) {
                 fl->pending_fin_ns = now_ns; /* окно повтора — от первого FIN */
             }
-            fl->pending_fin = 1; fl->pending_fin_seq = fin_seq;
+            fl->pending_fin = WAIT_CLIENT_FIN; fl->pending_fin_seq = fin_seq;
             d2k_capture_forget(&s->capture, &key);
             out->skipped = "клиент закрывает поток после ответа; ждём подтверждение или повтор FIN";
             return 0; /* retain bounded flow metadata, never hold/drop the FIN */
@@ -3708,6 +3822,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                        hello_len > fl->tcp_initial_server_window));
                 }
                 if (!fl->controller_probe) {
+                    /* A split ClientHello can reveal the media SNI only
+                       after TCP reassembly, including observation-only mode. */
+                    if (complete.have_sni)
+                        media_observe(s,hello+complete.sni_off,complete.sni_len,ip.family,
+                                      ip.src.bytes,ip.dst.bytes,rd16(t+2),now_ns);
                     memcpy(s->last_hello[k], hello, hello_len);
                     s->last_hello_len[k] = hello_len;
                     /* Опции — с ЭТОГО пакета: они у потока одни на все сегменты. */
@@ -3914,9 +4033,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         memcpy(&sport_be, t + 0, 2);
         size_t tcp_misses_before = d2k_plantab_shape_misses(s->plans);
         memcpy(&dport_be, t + 2, 2);
-        if(!controller_probe && tls.have_sni && t[2]==1 && t[3]==187)
+        if(!fl->controller_probe && tls.have_sni)
             media_observe(s,pkt+payload_off+tls.sni_off,tls.sni_len,ip.family,
-                          ip.src.bytes,ip.dst.bytes,now_ns);
+                          ip.src.bytes,ip.dst.bytes,rd16(t+2),now_ns);
         if(!controller_probe && tls.have_sni && tls.sni_len<256 && seen_shape!=D2K_PLAN_SHAPE_ANY) {
             d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be,
                 .path=s->packet_path};
@@ -3926,6 +4045,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             const d2k_plan *candidate=d2k_pf_lease_find(&s->preflight_leases,&scope,now_ns);
             if(preflight_outgoing_admitted(s,&key,fl,candidate))use=candidate;
         }
+        /* An armed measurement belongs to the marked connected socket.
+         * Ordinary verification must never inherit the LAN network lease. */
+        if(!use && fwd && controller_probe && !observe_only && !tls.exts_truncated && sport_be)
+            use=d2k_tcp16_find(s->plans,NULL,0,ip.src.bytes,ip.dst.bytes,ip.family,
+                               seen_shape,sport_be,dport_be,now_ns);
         if(!use)use = d2k_plantab_find_target_endpoint(s->plans,
                                      tls.have_sni ? pkt + payload_off + tls.sni_off : NULL,
                                      tls.have_sni ? tls.sni_len : 0,
@@ -3940,7 +4064,16 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             memcpy(scope.server,ip.dst.bytes,ip.family==6?16:4);
             memcpy(scope.name,pkt+payload_off+tls.sni_off,tls.sni_len);
             use=d2k_rx_trial_find(s->plans,&scope,sport_be,fl->flow_epoch,fl->incarnation,now_ns);
+            if(use)fl->rx_client_goal=d2k_rx_trial_goal(s->plans,use);
         }
+        /* Exact plans, preflight, measured client trials and exemptions have
+         * priority. A network result requires only the destination and the
+         * actual complete TLS shape. An absent SNI stays absent. */
+        if(!use && fwd && !controller_probe && !fl->controller_probe && !observe_only &&
+           !tls.exts_truncated && !hrr_hello)
+            use=d2k_tcp16_find(s->plans,tls.have_sni?pkt+payload_off+tls.sni_off:NULL,
+                  tls.have_sni?tls.sni_len:0,ip.src.bytes,ip.dst.bytes,ip.family,
+                  seen_shape,0,dport_be,now_ns);
         /* Имя и отказ по форме — в результат, для журнала решений (24.10.2026).
            Та же пара, что на UDP выше: по ней видно, видел ли датапат этот
            поток и почему не применил план. */
@@ -5004,6 +5137,8 @@ int d2k_session_hold_candidate(d2k_session *s, const uint8_t *p, size_t n) {
     }
     int candidate = d2k_plan_stream_input(s->plan) ||
         d2k_plan_record_boundary(s->plan,NULL) ||
+        d2k_tcp16_collect(s->plans,p+(v.dst.family==4?12:8),v.dst.bytes,v.dst.family,
+            fl->controller_probe?v.sport_be:0,v.dport_be,fl->last_ns) ||
         (!fl->controller_probe && d2k_rx_trial_collect(s->plans,v.dst.family,
             p+(v.dst.family==4?12:8),v.dst.bytes,
             v.sport_be,v.dport_be,tls.have_sni?p+v.header+tls.sni_off:NULL,tls.sni_len,

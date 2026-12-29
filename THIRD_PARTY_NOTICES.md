@@ -4,8 +4,9 @@
 
 Copyright (c) 2026 Necronicle. [Original project](https://github.com/necronicle/d2k).
 
-New D2K material and modifications from the licensing transition are covered
-by [D2K-PL-1.0](LICENSE) ([English translation](licenses/D2K-PL-1.0.en.txt)).
+New D2K material and modifications after a1e60f12 are covered
+by [D2K-PL-1.1](LICENSE) ([English translation](licenses/D2K-PL-1.1.en.txt)).
+Earlier contributions under [D2K-PL-1.0](licenses/D2K-PL-1.0.ru.txt) retain those terms.
 The following MIT notice applies to previously MIT-licensed material only.
 The upstream baseline immediately before the transition is
 [f0c91ff3](https://github.com/necronicle/d2k/tree/f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8).
@@ -90,7 +91,7 @@ are identical. Original project [D2O](https://github.com/t0fox/d2o), revision
 D2K integrated these files in `f046bda3028d981a2efef086fa47a3f7d4b3ab6b`.
 The upstream README at `6899df95fd9a3a2228c5b88ad71eb936f3effb8b` lists MIT.
 The attribution below identifies the upstream contributors. It was added
-by D2K, not copied from an upstream file header. D2K-PL-1.0 applies only
+by D2K, not copied from an upstream file header. The applicable version of D2K-PL applies only
 to new D2K contributions, without changing upstream rights.
 
 MIT License
@@ -118,3 +119,67 @@ SOFTWARE.
 The gzip inflater is from zlib 1.3.1 at
 `https://github.com/madler/zlib`, revision `51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf`.
 The license is in `licenses/zlib.txt` and is included in release archives.
+
+## TCP16 measurement data
+
+The destination intervals in `datapath/tcp16_ranges.inc` are derived from
+[IPtoASN](https://iptoasn.com/), IPv4 and IPv6 exports dated 2026-12-23.
+The underlying data is in the public domain under the
+[Open Data Commons PDDL](https://opendatacommons.org/licenses/pddl/1-0/).
+The D2K terms apply to our generator and implementation.
+
+Selected public test addresses in `core/profiles/tcp16_controls.inc` are from
+[Runnin4ik/dpi-detector, tcp16.json](https://github.com/Runnin4ik/dpi-detector/blob/8d6d25a733f82e97a2aad8435072f8a1e3e43958/tcp16.json).
+The following terms cover those data.
+
+```
+MIT License
+
+Copyright (c) 2026 Runnin4ik
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Selected test resources in `core/profiles/tcp16_controls.inc` are from
+[MarkSinD/freeze-check, targets.tsv](https://github.com/MarkSinD/freeze-check/blob/44d8c813d064315b1bb3dbdc37d9d82125ccc45d/targets.tsv).
+The following terms cover those data.
+
+```
+MIT License
+
+Copyright (c) 2026 MarkSinD
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

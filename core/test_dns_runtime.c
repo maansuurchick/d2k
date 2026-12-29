@@ -1,14 +1,15 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "d2k_dns_runtime.h"
 #include "d2k_dns_message.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +27,12 @@ static int client(int type,uint16_t port) {
 }
 static int listener(int type,struct sockaddr_in *a) {
     int fd=socket(AF_INET,type,0);socklen_t n=sizeof *a;
-    T(fd>=0 && !bind(fd,(struct sockaddr *)a,n) && !getsockname(fd,(struct sockaddr *)a,&n));
+    T(fd>=0);
+    if(bind(fd,(struct sockaddr *)a,n)<0){
+        T(a->sin_port && errno==EADDRINUSE);
+        close(fd);return -1;
+    }
+    T(!getsockname(fd,(struct sockaddr *)a,&n));
     if(type==SOCK_STREAM) T(!listen(fd,3));
     return fd;
 }
@@ -66,6 +72,76 @@ static int verify(const char *name,const uint8_t ip[4],uint32_t *ms,void *ctx) {
     checks++;*ms=113;
     return ctx!=NULL;
 }
+/* The client still has its original address for 68 s. No cache lookup
+ * occurs before then. Each worker reply needs fresh DNS and HTTPS proof. */
+enum late_case { DIRECT, COUNTDOWN, CANONICAL, PROTECTED };
+static void late_client(d2k_dns_runtime *r,int fd,int u,const d2k_meta_ranges *ranges,enum late_case mode) {
+    T(d2k_dns_runtime_scope(r,mode==PROTECTED?"edge.instagram.com\n":"other.example\n"));
+    int start=150+350*mode;
+    d2k_dns_pending *p=d2k_dns_runtime_queue(r);
+    d2k_dns_pending_failed(p,"i.instagram.com","57.144.244.192",443);
+    uint8_t q[512],answer[512],wire[512];
+    size_t n=d2k_dns_question("i.instagram.com",1,81,q,sizeof q);
+    size_t asked=mode==CANONICAL || mode==PROTECTED ?
+        d2k_dns_question("edge.instagram.com",1,81,q,sizeof q):n;
+    /* The canonical owner is compressed against the original question. */
+    const uint8_t cn[]={192,12,0,5,0,1,0,0,3,132,0,7,4,'e','d','g','e',192,14};
+    const uint8_t rr[]={192,12,0,1,0,1,0,0,0,60,0,4,57,144,34,192};
+    struct pollfd worker={.fd=fd,.events=POLLIN};
+    int last=-1,valid_until=0;
+    for(int sec=0;sec<=300;sec++) {
+        int ms=(start+sec)*1000,wait=60000;
+        struct pollfd f[D2K_DNS_FDS];
+        d2k_dns_runtime_prepare(r,f,ms,&wait);
+        if(poll(&worker,1,0)==1){
+            d2k_dns_lookup request;
+            d2k_dns_result result;
+            T(read(fd,&request,sizeof request)==sizeof request);
+            T(request.meta && request.len==n+22 && request.port==443);
+            T(!memcmp(request.failed,"\x39\x90\xf4\xc0",4));
+            memcpy(wire,request.query,n);
+            wire[2]=0x81;wire[3]=0x80;wire[7]=1;
+            size_t at=n;
+            if(mode==CANONICAL || mode==PROTECTED) {
+                wire[7]=2;
+                memcpy(wire+at,cn,sizeof cn);
+                at+=sizeof cn;
+            }
+            memcpy(wire+at,rr,sizeof rr);
+            if(at!=n)wire[at+1]=(uint8_t)(n+12);
+            /* A recursive resolver can return the same record with a
+             * decreasing TTL until it obtains a new authoritative answer. */
+            int ttl=mode==COUNTDOWN?60-sec%60:60;
+            wire[at+9]=(uint8_t)ttl;
+            valid_until=sec+(ttl<30?ttl:30);
+            memcpy(wire+at+sizeof rr,request.query+n,22);
+            T(d2k_dns_worker_answer(&request,wire,at+sizeof rr+22,ranges,verify,r,&result));
+            T(write(fd,&result,sizeof result)==sizeof result);
+            step(r,ms);
+            last=sec;
+        }
+        if(sec==68 || sec==136){
+            if(mode==PROTECTED && sec==136) {
+                T(!d2k_dns_runtime_lease(r,ms));
+                continue;
+            }
+            T(d2k_dns_runtime_lease(r,ms)>0);
+            if(mode==PROTECTED) {
+                /* A static name must not create demand for another lease
+                 * even before the final native-resolver routing decision. */
+                T(!d2k_dns_pending_reply(p,q,asked,answer,sizeof answer,start+sec));
+                continue;
+            }
+            T(write(u,q,asked)==(ssize_t)asked);
+            pump(r,u,ms);
+            T(read(u,answer,sizeof answer)==(ssize_t)asked+16);
+            T(!memcmp(answer+asked+12,rr+12,4));
+            T(last>sec-30 && answer[asked+9]==valid_until-sec);
+        }
+    }
+    T(!d2k_dns_runtime_lease(r,(start+300)*1000));
+    T(!d2k_dns_pending_reply(p,q,asked,answer,sizeof answer,start+300));
+}
 static char jpeg_cmd[512];
 static FILE *jpeg_open(const char *cmd, const char *mode) {
     (void)mode;
@@ -90,14 +166,26 @@ int main(void) {
     T(d2k_thumbnail_jpeg_tls("142.251.146.6","1.2",5));
     T(strstr(jpeg_cmd," -4 ") && strstr(jpeg_cmd,"i.ytimg.com:443:142.251.146.6"));
     alarm(10);
-    struct sockaddr_in a=loop(0),peer; socklen_t plen=sizeof peer;
-    int udp=listener(SOCK_DGRAM,&a), tcp=listener(SOCK_STREAM,&a);
+    struct sockaddr_in a,peer; socklen_t plen=sizeof peer;
+    /* A free ephemeral TCP port may already be in use by UDP or vice versa.
+     * Pick another pair only for a port collision, within the test alarm. */
+    int udp,tcp;
+    do {
+        a=loop(0);
+        tcp=listener(SOCK_STREAM,&a);
+        udp=listener(SOCK_DGRAM,&a);
+        if(udp<0)close(tcp);
+    } while(udp<0);
     uint16_t native=ntohs(a.sin_port);
     T(!d2k_dns_runtime_open(native,native));
     T(!d2k_dns_runtime_lan(0,0x08080808,24,"br0"));
     T(!d2k_dns_runtime_lan(0,0xc0a80101,0,"br0"));
     T(!d2k_dns_runtime_lan(0,0xc0a80101,24,"wan0"));
-    d2k_dns_runtime *r=d2k_dns_runtime_open(0,native);
+    d2k_dns_runtime *r;
+    do {
+        errno=0;
+        r=d2k_dns_runtime_open(0,native);
+    } while(!r && errno==EADDRINUSE);
     T(r);
     uint16_t port=d2k_dns_runtime_port(r);
     T(d2k_dns_runtime_scope(r,"other.example\n"));
@@ -242,7 +330,7 @@ int main(void) {
     }
     q[1]=29;
     T(!poll(&no_query,1,0));
-    int notify[2];T(!pipe(notify));
+    int notify[2];T(pipe(notify)>=0);
     T(d2k_dns_runtime_notify(r,notify[1],15000));
     T(d2k_dns_runtime_notify(r,notify[1],15100));
     T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"28\n",3));
@@ -299,14 +387,22 @@ int main(void) {
     memcpy(result.verified[0].ip,aaaa+12,16);
     result.verified[0].lifetime=60;
     T(write(pair[1],&result,sizeof result)==sizeof result);step(r,43000);
-    T(!pipe(notify));
+    T(pipe(notify)>=0);
     T(d2k_dns_runtime_notify(r,notify[1],43000));
     T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"30\n",3));
     T(d2k_dns_runtime_notify(r,notify[1],58000));
     T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"30\n",3));
     T(d2k_dns_runtime_notify(r,notify[1],73000));
     T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"29\n",3));
+    /* A TCP-only trial on 5222 never starts a background address check. */
+    step(r,93000);
+    T(!poll(&no_query,1,0));
+    T(!d2k_dns_runtime_lease(r,102000));
     close(notify[0]);close(notify[1]);
+    late_client(r,pair[1],u,&ranges,DIRECT);
+    late_client(r,pair[1],u,&ranges,COUNTDOWN);
+    late_client(r,pair[1],u,&ranges,CANONICAL);
+    late_client(r,pair[1],u,&ranges,PROTECTED);
     close(pair[1]);
     d2k_dns_runtime_close(r);
     close(u);

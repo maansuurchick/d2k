@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #include "d2k_dns_refresh.h"
@@ -27,7 +27,7 @@ static int meta_zone(const char *host) {
     static const char *const zones[]={"instagram.com","cdninstagram.com","fbcdn.net",
         "facebook.com","whatsapp.com","whatsapp.net"};
     for(size_t i=0;i<sizeof zones/sizeof *zones;i++)
-        if(in_zone(host,zones[i]))return 1;
+        if(in_zone(host,zones[i]))return (int)i+1;
     return 0;
 }
 
@@ -62,7 +62,7 @@ size_t d2k_dns_begin(int meta,d2k_dns_refresh *j,const char *host,const uint8_t 
     static const char *const local[]={"localhost","local","lan","home.arpa",
         "internal","invalid","onion","in-addr.arpa","ip6.arpa"};
     for(size_t i=0;i<sizeof local/sizeof *local;i++) if(in_zone(name,local[i]))return 0;
-    if(meta!=meta_zone(name) || (meta && strstr(name,"-netseer-ipaddr-assoc.")))return 0;
+    if(meta!=(meta_zone(name)!=0) || (meta && strstr(name,"-netseer-ipaddr-assoc.")))return 0;
     if(meta) for(size_t i=0;i<n;i++) {
         char ch=name[i];
         if(!((ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='.'||ch=='-'))return 0;
@@ -141,8 +141,13 @@ static int accept_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t
     struct d2k_dns_address rr[D2K_DNS_CHOICES];
     size_t count=0;
     if(!len || !d2k_dns_ecs_matches(b,n,ecs+sizeof ecs-3) ||
-       d2k_dns_answer_addresses(plain,len,b,n,rr,D2K_DNS_CHOICES,&count,64)!=D2K_DNS_ADDRESS_OK)
+       d2k_dns_answer_addresses_owner(plain,len,b,n,rr,D2K_DNS_CHOICES,&count,64,
+                                      j->canonical)!=D2K_DNS_ADDRESS_OK)
         return 0;
+    /* Only link the terminal A actually supplied for this name, inside
+     * the same service zone. TLS verification always uses j->name. */
+    if(!ranges || j->width!=4 || j->port!=443 || meta_zone(j->name)!=meta_zone(j->canonical) ||
+       strstr(j->canonical,"-netseer-ipaddr-assoc."))j->canonical[0]=0;
     for(size_t i=0;i<count;i++) {
         if(!rr[i].ttl || rr[i].ttl>UINT64_MAX-now ||
            !d2k_dns_public(rr[i].address,j->width) || !memcmp(j->failed,rr[i].address,j->width)) continue;
@@ -179,7 +184,7 @@ int d2k_dns_refresh_confirm(d2k_dns_refresh *j,uint64_t gen,const char *name,
     return 0;
 }
 
-int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,uint64_t now) {
+static int commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,uint64_t now,int renewal) {
     if(!j || !gen || gen!=j->generation || !cache) return 0;
     const d2k_dns_choice *first=NULL,*second=NULL;
     for(size_t i=0;i<j->count;i++) {
@@ -199,19 +204,23 @@ int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,
         if(until>second->until) until=second->until;
     }
     /* A 5222 connect is only a short trial, never evidence for renewal. */
-    d2k_dns_origin origin={.width=w,.port=j->port==5222?0:j->port};
+    d2k_dns_origin origin={.width=w,.port=j->port==5222?0:j->port,.renewal=renewal};
     memcpy(origin.ip,j->failed,w);
-    if(until-now>INT32_MAX || !d2k_dns_store(cache,j->name,ips,second?2:1,
-                                                   (uint32_t)(until-now),now,&origin)) return 0;
+    if(until-now>INT32_MAX || !d2k_dns_store_answer(cache,j->name,ips,second?2:1,
+                                (uint32_t)(until-now),now,&origin,j->canonical))return 0;
     j->committed_until=until;
     j->generation=0;
     return 1;
 }
 
+int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,uint64_t now) {
+    return commit(j,gen,cache,now,0);
+}
+
 /* Keep the event loop independent of DNS and TLS latency. On saturation,
  * retain the current cache and let subsequent scheduler observations retry. */
 enum { QUEUE_SIZE=8 };
-typedef struct { char name[254]; uint8_t failed[16],meta,width; uint16_t port; } pending_name;
+typedef struct { char name[254]; uint8_t failed[16],meta,width,renewal; uint16_t port; } pending_name;
 static int same(const pending_name *a,const pending_name *b) {
     return a->width==b->width && a->port==b->port && !strcmp(a->name,b->name) &&
            !memcmp(a->failed,b->failed,a->width);
@@ -241,8 +250,7 @@ void d2k_dns_pending_reset(d2k_dns_pending *p) {
     d2k_dns_cache_clear(p->cache);
 }
 
-void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
-    d2k_dns_pending *p=ctx;
+static void enqueue(d2k_dns_pending *p,const char *name,const char *ip,uint16_t port,int renewal) {
     uint8_t addr[16]={0},wire[D2K_DNS_ECS_MAX];
     d2k_dns_refresh j;
     if(!p || !ip)return;
@@ -250,13 +258,26 @@ void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t p
     if(w==16 && inet_pton(AF_INET6,ip,addr)!=1)return;
     if(!d2k_dns_begin(0,&j,name,addr,w,port,1,0,wire,sizeof wire) &&
        !d2k_dns_begin(1,&j,name,addr,w,port,1,0,wire,sizeof wire))return;
-    pending_name item={.width=w,.port=port,.meta=j.meta};
+    pending_name item={.width=w,.port=port,.meta=j.meta,.renewal=renewal};
     strcpy(item.name,j.name);
     memcpy(item.failed,addr,w);
-    if(p->active && same(&p->current,&item))return;
-    for(unsigned i=0;i<p->count;i++)
-        if(same(&p->queue[(p->head+i)%QUEUE_SIZE],&item))return;
+    /* Coalesce work, but retain a real failure observed during a refresh. */
+    if(p->active && same(&p->current,&item)){
+        if(!renewal)p->current.renewal=0;
+        return;
+    }
+    for(unsigned i=0;i<p->count;i++){
+        pending_name *queued=&p->queue[(p->head+i)%QUEUE_SIZE];
+        if(same(queued,&item)){
+            if(!renewal)queued->renewal=0;
+            return;
+        }
+    }
     if(p->count<QUEUE_SIZE)p->queue[(p->head+p->count++)%QUEUE_SIZE]=item;
+}
+
+void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
+    enqueue(ctx,name,ip,port,0);
 }
 
 size_t d2k_dns_pending_take(d2k_dns_pending *p,uint16_t id,d2k_dns_refresh *job,
@@ -279,7 +300,7 @@ int d2k_dns_pending_finish(d2k_dns_pending *p,d2k_dns_refresh *j,uint64_t now) {
        j->meta!=p->current.meta) return 0;
     uint64_t generation=p->active;
     p->active=0;
-    return d2k_dns_refresh_commit(j,generation,p->cache,now);
+    return commit(j,generation,p->cache,now,p->current.renewal);
 }
 
 uint64_t d2k_dns_pending_timer(d2k_dns_pending *p,uint64_t now) {
@@ -287,7 +308,7 @@ uint64_t d2k_dns_pending_timer(d2k_dns_pending *p,uint64_t now) {
     char name[254],addr[INET6_ADDRSTRLEN];d2k_dns_origin failed={0};
     uint64_t next=d2k_dns_cache_timer(p->cache,now,name,&failed);
     if(failed.width && inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
-        d2k_dns_pending_failed(p,name,addr,failed.port);
+        enqueue(p,name,addr,failed.port,1);
     return next;
 }
 size_t d2k_dns_pending_reply(d2k_dns_pending *p,const uint8_t *q,size_t n,
@@ -297,6 +318,6 @@ size_t d2k_dns_pending_reply(d2k_dns_pending *p,const uint8_t *q,size_t n,
     size_t hit=d2k_dns_cache_lookup(p->cache,q,n,out,cap,now,name,&failed);
     if(failed.width &&
        inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
-        d2k_dns_pending_failed(p,name,addr,failed.port);
+        enqueue(p,name,addr,failed.port,1);
     return hit;
 }

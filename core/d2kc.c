@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -78,12 +78,16 @@ static const char *provider_ips_path;
 #include "d2k_diagnostics.h"
 #include "../runtime/d2k_diagnostics_files.h"
 #include "d2k_httpsprobe.h"
+#include "d2k_httpdeliver.h"
 #include "d2k_httpsearch.h"
 #include "d2k_plantlv.h"
 #include "d2k_groups.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "d2k_link.h"
+#ifdef D2K_TCP16_NET
+#include "tcp16_net.h"
+#endif
 #include <arpa/inet.h>
 
 /* Переходник к перенесённому измерителю (detect/bridge.c). Объявлен здесь, а
@@ -584,6 +588,7 @@ static void sched_say(void *ctx, const char *line) {
 
 /* Поиск обхода самого HTTP (шаг 4): имена, у которых HTTPS нет. */
 static d2k_httpsearch *g_hs;
+static d2k_httpdeliver *g_hd;
 static d2k_hs_runner *g_hr;
 static int g_link_fd = -1;
 static uint32_t g_probe_mark;
@@ -985,11 +990,17 @@ int main(int argc, char **argv) {
     const char *synthesis_https_env=getenv("D2K_SYNTHESIS_HTTPS");
     const char *synthesis_record_env=getenv("D2K_SYNTHESIS_RECORD");
     int synthesis_only=0,synthesis_https=synthesis_https_env && !strcmp(synthesis_https_env,"1");
+#ifdef D2K_TCP16_NET
+    int enable_networks=0;
+#endif
     int synthesis_record=synthesis_record_env && !strcmp(synthesis_record_env,"1");
 
     for (int i = 1; i < argc; i++) {
         const char *f = argv[i];
         if(!strcmp(f,"--synthesis-only")) {synthesis_only=1;}
+#ifdef D2K_TCP16_NET
+        else if(!strcmp(f,"--tcp16-net")) {enable_networks=1;}
+#endif
         else if(!strcmp(f,"--synthesis-https")) {synthesis_https=1;}
         else if(!strcmp(f,"--synthesis-record")) {synthesis_record=1;}
         else if (strcmp(f, "--cpu-quota") == 0 && i + 1 < argc) {
@@ -1225,6 +1236,21 @@ int main(int argc, char **argv) {
         g_hs = d2k_httpsearch_new(&ops);
         if (g_hs) { hs_measured_poisons(g_hs, &cat); }
     }
+    if (g_hs && !synthesis_only) {
+        d2k_httpdeliver_cfg hcfg = {
+            .listen_port = 18080, .probe_port = 80,
+            .probe_ms = (uint16_t)d2k_hs_probe_ms, .mark = g_probe_mark,
+            .install_rules = 1, .origin = d2k_httpdeliver_original_dst, .origin_ctx = NULL
+        };
+        g_hd = d2k_httpdeliver_new(&hcfg);
+        if (!g_hd) {
+            fprintf(stderr, "d2kc: приёмник HTTP-диапазонов не завёлся — "
+                            "перехват не ставится, действующий трафик без изменений\n");
+        } else {
+            printf("d2kc: приёмник HTTP-диапазонов готов, порт %u (прослушивание только при активных привязках)\n",
+                   (unsigned)d2k_httpdeliver_port(g_hd));
+        }
+    }
     if (!g_hs && !synthesis_only) {
         fprintf(stderr, "d2kc: поиск обхода HTTP не завёлся — вставка в HTTP без HTTPS "
                         "останется как есть\n");
@@ -1298,6 +1324,7 @@ int main(int argc, char **argv) {
     if(d2k_sched_set_synthesis_only(s,synthesis_only)) {
         fprintf(stderr,"d2kc: SYNTHESIS_ONLY dependencies rejected\n");return 2;
     }
+    if(!synthesis_only)d2k_sched_tcp16_open(s,catpath,now_ms());
     if(synthesis_only)printf("d2kc: SYNTHESIS_ONLY=1: старый поиск и восстановление каталога отключены; цели владельца — в DIRECT тени\n");
     else if(synthesis_record)printf("d2kc: SYNTHESIS_RECORD=1: проверка TLS-записей только после измеренного обрыва приёма\n");
     else if(synthesis_https)printf("d2kc: SYNTHESIS_HTTPS=1: HTTPS-опыты включены в рабочем контроллере\n");
@@ -1325,6 +1352,15 @@ int main(int argc, char **argv) {
     /* Версия провода: объявлена ли вообще и совпала ли. Оба «нет» означают
        «мы не знаем, с кем говорили», и оба обязаны быть слышны. */
     int proto_seen = 1, proto_bad = 0;
+#ifdef D2K_TCP16_NET
+    n16_service *networks=NULL;
+    int64_t net_tick_at=now_ms();
+    if(enable_networks && !synthesis_only) {
+        networks=n16_start(d2k_sched_tcp16_history(s),fd,measure_mark,mark,
+                           greeting.send_maxlen,catpath,net_tick_at);
+        if(!networks)fprintf(stderr,"d2kc: TCP16 network controls unavailable\n");
+    }
+#endif
     int64_t last_report = now_ms();
 
     /* Путь вида для панели: рядом с каталогом, если не задан явно. Панель
@@ -1342,6 +1378,7 @@ int main(int argc, char **argv) {
     int64_t last_live = 0;
 
     int64_t last_tick = now_ms(), last_save = last_tick;
+    size_t last_hd_deliveries = 0;
 #ifdef D2K_TRUSTED_DOH
     int64_t last_ip_save=last_tick;
 #endif
@@ -1438,7 +1475,7 @@ int main(int argc, char **argv) {
             }
         }
         (void)d2k_runtime_heartbeat(health_path, greeting.release_id, 1, 1, 1);
-        struct pollfd pfd[5+DNS_EXTRA_FDS];
+        struct pollfd pfd[6+DNS_EXTRA_FDS];
         pfd[0].fd = fd;                       pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = d2k_sched_wake_fd(s);     pfd[1].events = POLLIN; pfd[1].revents = 0;
         pfd[2].fd = d2k_httpsprobe_wake_fd(hp); pfd[2].events = POLLIN; pfd[2].revents = 0;
@@ -1476,6 +1513,10 @@ int main(int argc, char **argv) {
             d2k_dns_runtime_prepare(dns_pilot,pfd+5,now_ms(),&wait);
             count+=D2K_DNS_FDS;
         }
+#endif
+#ifdef D2K_TCP16_NET
+        nfds_t net_slot=count;
+        if(networks)pfd[count++]=(struct pollfd){.fd=n16_wake_fd(networks),.events=POLLIN};
 #endif
         int pr = poll(pfd, count, wait);
 #ifdef D2K_DNS_PILOT
@@ -1528,6 +1569,9 @@ int main(int argc, char **argv) {
                         break;
                     }
                     seen_events++;
+#ifdef D2K_TCP16_NET
+                    if(networks && n16_event(networks,&ev))continue;
+#endif
                     switch (ev.kind) {
                     case D2K_EV_HELLO:    seen_hello++; observe_meta_name(ev.name); break;
                     case D2K_EV_SUSPECT:  seen_suspect++; break;
@@ -1599,6 +1643,25 @@ int main(int argc, char **argv) {
             if (d2k_hs_runner_done(g_hr, &hr)) { d2k_httpsearch_result(g_hs, &hr, now_ms()); }
         }
         if (g_hs) { d2k_httpsearch_tick(g_hs, now_ms()); }
+        if (g_hd && g_hs) {
+            int64_t t = now_ms();
+            d2k_hs_delivery ch[D2K_HTTPDELIVER_MAX];
+            size_t nch = d2k_httpdeliver_take_changed(g_hd, ch, D2K_HTTPDELIVER_MAX);
+            for (size_t i = 0; i < nch; i++) {
+                if (d2k_httpsearch_delivery_changed(g_hs, &ch[i], t))
+                    fprintf(stderr, "d2kc: HTTP доставка %s: версия изменилась — привязка опыта снята\n",
+                            ch[i].host);
+            }
+            d2k_hs_delivery dl[D2K_HTTPDELIVER_MAX];
+            size_t n = d2k_httpsearch_deliveries(g_hs, t, dl, D2K_HTTPDELIVER_MAX);
+            /* Idle receiver: no sync, rule reconciliation or listener work
+               once there are no live bindings, pending rule cleanup or
+               invalidation to publish. */
+            if (n || last_hd_deliveries || nch || d2k_httpdeliver_pending(g_hd)) {
+                d2k_httpdeliver_sync(g_hd, dl, n, t);
+                last_hd_deliveries = n;
+            }
+        }
         /* Таблица датапата вытесняет давно не нужные записи (LRU): свои
            HTTP-планы ставятся заново раз в 30 мин (ревью M-5). */
         static int64_t last_http_push;
@@ -1634,6 +1697,12 @@ int main(int argc, char **argv) {
             last_tick = t;
         }
 
+#ifdef D2K_TCP16_NET
+        if(networks && (t>=net_tick_at || (pr>0 && (pfd[net_slot].revents&POLLIN)))) {
+            n16_tick(networks,t);
+            net_tick_at=t+1000;
+        }
+#endif
         if (t - last_report >= REPORT_EVERY_MS) {
             size_t n_binds = 0, n_plans = 0;
             for (size_t b = 0; b < cat.n_boxes; b++) {
@@ -1718,9 +1787,13 @@ int main(int argc, char **argv) {
        «останавливаюсь» не видно ровно тогда, когда его и ищут. */
     fflush(stdout);
     d2k_detect_stop_all();
+#ifdef D2K_TCP16_NET
+    n16_stop(networks);
+#endif
     d2k_httpsprobe_free(hp);
     /* Сперва дождаться зонда (он держит сокет), потом снять свою пробу. */
     d2k_hs_runner_free(g_hr);
+    d2k_httpdeliver_free(g_hd);
     d2k_httpsearch_free(g_hs);
 #ifdef D2K_TRUSTED_DOH
     d2k_dns_capture_free(dns_capture);

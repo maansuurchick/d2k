@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -168,6 +168,7 @@ static int fails;
 
 static int tcp_calls, quic_calls;
 static int voice_calls;
+static d2k_voice_verdict voice_fixture = D2K_VOICE_BLOCKED;
 static int voice_discovery_fixture;
 static int voice_seen_known;
 static d2k_verdict tcp_answer = D2K_V_OPAQUE;
@@ -220,6 +221,7 @@ static d2k_voice_res stub_voice(const d2k_voice_opt *opt) {
     d2k_voice_res r;
     memset(&r, 0, sizeof r);
     voice_calls++;
+    if (voice_fixture != D2K_VOICE_BLOCKED) { r.verdict = voice_fixture; return r; }
     if (opt && opt->known_discovery_prefix) { voice_seen_known=1; return r; }
     if (!opt || opt->mark != 0x2d || !opt->flow_port_a || !opt->flow_port_b ||
         (voice_discovery_fixture && !opt->discovery)) { return r; }
@@ -2367,6 +2369,111 @@ static void confirm_once(d2k_catalog *cat, int link_fd, const char *target,
     confirm_transport(cat, link_fd, target, cport, 6);
 }
 
+static void answer_area(d2k_sched *s, uint16_t cmd, int ok) {
+    d2k_ev ack={.kind=D2K_EV_ACK, .code=cmd, .num=ok ? 1u<<8 : D2K_ACK_NO_ROOM};
+    CHECK(last_area_command()==cmd,"expected area command before ACK");
+    area_ack_id(&ack);
+    forget_sent();
+    d2k_sched_event(s,&ack);
+    sync_out(s);
+}
+
+/* #97: replay the wire responses, not a change to the learned observations.
+ * A failed ECH exception also blocks the TLS 1.3 fallback for that child. */
+static void area_failure_isolation(d2k_catalog *cat,int fd,const d2k_domain_group *seed) {
+    d2k_group_state *saved=cat->groups, *gs=calloc(1,sizeof *gs);
+    CHECK(gs,"allocate isolated groups");
+    if(!gs)return;
+    cat->groups=gs;
+    const char *names[]={"example.com","x.example.com","otherexample.com","example.com","example.com"};
+    for(size_t i=0;i<5;i++) {
+        gs->groups[i]=*seed;
+        strcpy(gs->groups[i].suffix,names[i]);
+    }
+    gs->groups[3].key.family=6;
+    gs->groups[4].key.shape=D2K_SHAPE_LEGACY;
+    gs->n_groups=5;
+    for(size_t i=0;i<2;i++) {
+        d2k_group_observation *o=&gs->observations[i];
+        o->key=seed->key; o->evidence=D2K_GROUP_DIRECT_CLEAR;
+        strcpy(o->name,i?"clean.otherexample.com":"clean.x.example.com");
+    }
+    gs->observations[0].key.shape=D2K_LINK_SHAPE_ECH_TCP;
+    gs->n_observations=2;
+    d2k_sched *s=d2k_sched_new(cat,fd,0x2d);
+    CHECK(s,"#97 controller");
+    if(s) {
+        saidbuf[0]=0;d2k_sched_set_say(s,collect_say,NULL);
+        drain(); forget_sent(); d2k_sched_sync(s); sync_out(s);
+        CHECK(sent_has("clean.x.example.com"),"exceptions precede inherited plans");
+        answer_area(s,D2K_CMD_SET_BYPASS,0);
+        CHECK(said("SET_BYPASS"),"#97 refusal identifies the actual table");
+        CHECK(last_area_command()==D2K_CMD_SET_BYPASS && sent_has("clean.otherexample.com"),
+              "#97 one refusal must not starve unrelated exceptions");
+        answer_area(s,D2K_CMD_SET_BYPASS,1);
+        CHECK(sent_has("otherexample.com"),"neither ancestor may inherit around the ECH exception");
+        answer_area(s,D2K_CMD_SET_SUFFIX,0);
+        CHECK(said("SET_SUFFIX"),"suffix refusal identified separately");
+        answer_area(s,D2K_CMD_SET_SUFFIX,1);
+        answer_area(s,D2K_CMD_SET_SUFFIX,1);
+        CHECK(!d2k_sched_sync_pending(s),"remaining IPv6 and TLS 1.2 rules finish without spinning");
+        forget_sent(); d2k_sched_sync(s); sync_out(s);
+        CHECK(sent_has("clean.x.example.com"),"retry the rejected exception on the next pass");
+        answer_area(s,D2K_CMD_SET_BYPASS,1);
+        for(int i=0;i<3;i++) {
+            CHECK(sent_has(names[i]),"retry only previously blocked or refused families");
+            answer_area(s,D2K_CMD_SET_SUFFIX,1);
+        }
+        CHECK(!d2k_sched_sync_pending(s),"all recovered, no duplicate sends");
+        gs->n_observations=0;
+        d2k_sched_sync(s); sync_out(s);
+        answer_area(s,D2K_CMD_DEL_BYPASS,0);
+        answer_area(s,D2K_CMD_DEL_BYPASS,1);
+        CHECK(!d2k_sched_sync_pending(s),"refused deletion cannot starve another removal");
+        d2k_sched_sync(s); sync_out(s);
+        answer_area(s,D2K_CMD_DEL_BYPASS,1);
+        CHECK(!d2k_sched_sync_pending(s),"only the unacknowledged deletion is retried");
+
+        /* Both parent plans are already on the wire. A later, unrelated
+           exception could wait for its ACK for seconds. Withdraw first. */
+        gs->n_observations=2;
+        d2k_sched_sync(s); sync_out(s);
+        answer_area(s,D2K_CMD_SET_BYPASS,0);
+        CHECK(last_area_command()==D2K_CMD_DEL_SUFFIX,
+              "#97 withdraw the unsafe installed parents before waiting on unrelated keys");
+        d2k_ev late={.kind=D2K_EV_ACK,.code=D2K_CMD_DEL_SUFFIX,.num=1u<<8};
+        area_ack_id(&late);
+        forget_sent(); skip_ahead(s,6000); sync_out(s);
+        CHECK(last_area_command()==D2K_CMD_DEL_SUFFIX,"lost withdrawal ACK retried");
+        d2k_sched_event(s,&late); sync_out(s);
+        CHECK(sent_command_count(D2K_CMD_DEL_SUFFIX,NULL,0)==1,
+              "stale withdrawal ACK cannot advance the cursor");
+        answer_area(s,D2K_CMD_DEL_SUFFIX,1);
+        answer_area(s,D2K_CMD_DEL_SUFFIX,1);
+        CHECK(sent_has("clean.otherexample.com"),"resume independent exception after withdrawal");
+        answer_area(s,D2K_CMD_SET_BYPASS,1);
+        CHECK(!d2k_sched_sync_pending(s),"withdrawn parents not reactivated on the same pass");
+
+        gs->observations[2]=gs->observations[1];
+        strcpy(gs->observations[2].name,"next.otherexample.com");
+        gs->n_observations=3;
+        d2k_sched_sync(s); sync_out(s);
+        forget_sent(); skip_ahead(s,6000); sync_out(s);
+        CHECK(sent_has("clean.x.example.com"),"retry missing exception once");
+        forget_sent(); skip_ahead(s,6000); sync_out(s);
+        CHECK(sent_has("next.otherexample.com"),"a second lost ACK cannot freeze unrelated keys");
+        answer_area(s,D2K_CMD_SET_BYPASS,1);
+        CHECK(!d2k_sched_sync_pending(s),"lost ACK must not enable the dependent parents");
+        d2k_sched_sync(s); sync_out(s);
+        answer_area(s,D2K_CMD_SET_BYPASS,1);
+        answer_area(s,D2K_CMD_SET_SUFFIX,1);
+        answer_area(s,D2K_CMD_SET_SUFFIX,1);
+        CHECK(!d2k_sched_sync_pending(s),"new exception ACK restores only the two parents");
+        d2k_sched_free(s);
+    }
+    cat->groups=saved; free(gs); drain(); forget_sent();
+}
+
 /* Задача 54: нейтральный байт перепроверки мёртвого адреса. */
 static int ack_calls;
 static int ack_answer;
@@ -3161,7 +3268,9 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
         }
     }
     CHECK(matched,"каталог изменил байты, длину или число копий arm");
-    for (int accepted=0;accepted<=1;accepted++) {
+    enum { REJECTED, BLOCKED, CONFIRMED, RECHECK };
+    for (int run=REJECTED;run<=RECHECK;run++) {
+        int accepted=run!=REJECTED;
         int calls = voice_calls;
         d2k_sched *s = d2k_sched_new(&loaded,fd,0x2d);
         CHECK(s != NULL, "создание нового планировщика голоса");
@@ -3188,6 +3297,133 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                 d2k_sched_event(s,&su);
                 spin(s,20);
                 CHECK(voice_calls == calls + !accepted,"первое подозрение неверно обработано после ACK");
+                if (accepted) {
+                    su.code=D2K_SUSPECT_SILENT;
+                    su.planned=D2K_LINK_PLANNED_YES;
+                    su.client_shape=D2K_LINK_SHAPE_VOICE;
+                }
+                if (run==CONFIRMED) {
+                    /* A successful scoped trial must not create another
+                       wildcard while the matching class is already live. */
+                    d2k_sched_set_voice_reply_query(s,query_voice_fixture);
+                    forget_sent();
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    d2k_ev ap=ev_applied(17,40214);
+                    CHECK(last_addr_probe_endpoint(src,&sport,ap.trial_id),
+                          "no scoped trial for recheck confirmation");
+                    voice_execution_fixture(&ap);
+                    d2k_sched_event(s,&ap);
+                    tick_frozen(s);
+                    ack_service_install(s);
+                    CHECK(!sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key) &&
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key) &&
+                          sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0)==1,
+                          "confirming the scoped plan displaced the same class");
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0)==1 &&
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id),
+                          "scoped confirmation left duplicate or missing class owners");
+                }
+                if (run==BLOCKED) {
+                    forget_sent();
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    uint8_t scoped[D2K_TRIAL_ID_LEN]={0};
+                    CHECK(voice_calls==calls+1 &&
+                          !sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key) &&
+                          sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0)==1 &&
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key) &&
+                          last_addr_probe_endpoint(src,&sport,scoped) &&
+                          memcmp(scoped,ack.trial_id,sizeof scoped),
+                          "one blocked endpoint displaced the confirmed class");
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id) &&
+                          sent_has_bytes(scoped,sizeof scoped),
+                          "the class and scoped trial must renew independently");
+                    d2k_sched_event(s,&ack);
+                    /* A region change must retire only the waiting trial. */
+                    forget_sent();
+                    h.low_ip[3]=su.low_ip[3]=2;
+                    h.low_port=su.low_port=19331;
+                    voice_fixture=D2K_VOICE_NO_CALL;
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    voice_fixture=D2K_VOICE_BLOCKED;
+                    CHECK(voice_calls==calls+2 &&
+                          sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0)==1 &&
+                          sent_has_bytes(scoped,sizeof scoped) &&
+                          !sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key),
+                          "switching regions retired the wrong voice lease");
+                }
+                if (run==RECHECK) {
+                    /* One endpoint responding or disappearing during the
+                       check must not strand the next region without a plan. */
+                    static const d2k_voice_verdict results[] = {
+                        D2K_VOICE_CLEAR, D2K_VOICE_NO_CALL, D2K_VOICE_NO_ORACLE,
+                        D2K_VOICE_FLAKY, D2K_VOICE_UNMEASURED, D2K_VOICE_NO_UDP
+                    };
+                    for(size_t k=0;k<sizeof results/sizeof *results;k++) {
+                        skip_ahead(s,1000); /* beyond the measurement start gap */
+                        forget_sent();
+                        voice_fixture=results[k];
+                        d2k_sched_event(s,&h);
+                        d2k_sched_event(s,&su);
+                        drain();
+                        CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0),
+                              "class lease removed before the voice verdict");
+                        spin(s,30);
+                        drain();
+                        calls++;
+                        CHECK(voice_calls==calls,"planned voice suspicion was not rechecked");
+                        CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0) &&
+                              !sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0),
+                              "recheck replaced the live voice lease");
+                        CHECK(!sent_command_count(D2K_CMD_SET_ENDPOINT_BOUND,NULL,0),
+                              "recheck confirmed a new service plan");
+                    }
+                    /* Queue the next check inside the launch gap. The
+                       independent watcher must still renew its own trial. */
+                    forget_sent();
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    spin(s,30);
+                    calls++;
+                    CHECK(voice_calls==calls &&
+                          sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id) &&
+                          !sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0),
+                          "queued voice check interfered with class renewal");
+                    d2k_sched_event(s,&ack);
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1,
+                          "recovered class lease did not renew");
+                    /* The confirmation above may have added a binding in
+                       another box. Disable every eligible IPv4 class record. */
+                    for(size_t i=0;i<loaded.n_boxes;i++)
+                        for(size_t j=0;j<loaded.boxes[i].n_binds;j++) {
+                            d2k_cat_binding *record=&loaded.boxes[i].binds[j];
+                            if(record->transport==17 && record->family==4 &&
+                               !strcmp(record->target,D2K_LINK_VOICE_CLASS))record->enabled=0;
+                        }
+                    d2k_sched_event(s,&ack);
+                    forget_sent();
+                    voice_fixture=D2K_VOICE_NO_CALL;
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    voice_fixture=D2K_VOICE_BLOCKED;
+                    CHECK(voice_calls==calls+1 &&
+                          sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1 &&
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key),
+                          "recheck revived disabled voice plan");
+                }
             }
             d2k_sched_free(s);
         }
@@ -3639,6 +3875,7 @@ int main(int argc, char **argv) {
         d2k_domain_group g_match;
         const d2k_domain_group *g = d2k_group_match(c.groups, "rr-new.googlevideo.com", &key, &g_match);
         CHECK(g && !strcmp(g->suffix, "googlevideo.com"), "three own blocking outcomes teach shared area");
+        if(g)area_failure_isolation(&c,sv[0],g);
         d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
         tcp_calls = vol_calls = ver_calls = 0;
         d2k_ev h = ev_hello(6, 40304, "rr-new.googlevideo.com");
@@ -3723,10 +3960,13 @@ int main(int argc, char **argv) {
         ack.code = D2K_CMD_SET_BYPASS; ack.num = D2K_ACK_NO_ROOM;
         area_ack_id(&ack);
         d2k_sched_event(s, &ack); sync_out(s);
-        CHECK(!d2k_sched_sync_pending(s), "negative area ACK ends sync explicitly");
+        CHECK(last_area_command()==D2K_CMD_DEL_SUFFIX, "an installed family cannot stay active without its new exception");
+        answer_area(s,D2K_CMD_DEL_SUFFIX,1);
+        CHECK(!d2k_sched_sync_pending(s), "negative ACK must not trigger an immediate retry loop");
         drain(); forget_sent(); d2k_sched_sync(s); sync_out(s);
         CHECK(sent_command_count(D2K_CMD_SET_BYPASS, NULL, 0) == 1, "negative ACK was not remembered as installed");
         ack.num = 1u << 8; area_ack_id(&ack); d2k_sched_event(s, &ack); sync_out(s);
+        answer_area(s,D2K_CMD_SET_SUFFIX,1);
         CHECK(d2k_group_match(c.groups, "rr-other.googlevideo.com", &key, &match), "other members retain learned plan");
         tcp_answer = D2K_V_CLEAR; vol_direct_complete = 1;
         h = ev_hello(6, 40305, "clean.googlevideo.com"); d2k_sched_event(s, &h);
